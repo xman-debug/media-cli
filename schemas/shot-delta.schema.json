@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "shot-delta",
+  "$defs": {
+    "region": {
+      "type": "object",
+      "required": ["x", "y", "width", "height", "pixels"],
+      "properties": {
+        "x": {"type": "integer", "minimum": 0},
+        "y": {"type": "integer", "minimum": 0},
+        "width": {"type": "integer", "minimum": 0},
+        "height": {"type": "integer", "minimum": 0},
+        "pixels": {"type": "integer", "minimum": 0},
+        "number": {"type": "integer", "minimum": 0},
+        "crop": {
+          "type": "object",
+          "required": ["x", "y", "width", "height", "before", "after"],
+          "properties": {
+            "x": {"type": "integer", "minimum": 0},
+            "y": {"type": "integer", "minimum": 0},
+            "width": {"type": "integer", "minimum": 0},
+            "height": {"type": "integer", "minimum": 0},
+            "before": {"type": "string"},
+            "after": {"type": "string"}
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "changed_pixels",
+        "region_count",
+        "pages",
+        "status",
+        "ignore_rects",
+        "comparison_size",
+        "changed_ratio",
+        "shown_count",
+        "regions"
+      ],
+      "properties": {
+        "changed_pixels": {"type": "integer", "minimum": 0},
+        "region_count": {"type": "integer", "minimum": 0},
+        "pages": {"type": "array", "items": {"type": "string"}},
+        "status": {"enum": ["変更あり", "変更なし"]},
+        "ignore_rects": {
+          "type": "array",
+          "items": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4}
+        },
+        "comparison_size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+        "changed_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "shown_count": {"type": "integer", "minimum": 0},
+        "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}},
+        "dry_run": {"const": true}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["total", "failed", "items", "changed", "unchanged"],
+      "properties": {
+        "total": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["out", "status", "name"],
+            "properties": {
+              "out": {"type": "string"},
+              "status": {"enum": ["変更なし", "変更あり", "エラー"]},
+              "name": {"type": "string"},
+              "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}},
+              "error": {"type": "string"},
+              "changed_pixels": {"type": "integer", "minimum": 0},
+              "region_count": {"type": "integer", "minimum": 0},
+              "pages": {"type": "array", "items": {"type": "string"}}
+            },
+            "if": {"properties": {"status": {"const": "エラー"}}},
+            "then": {"required": ["error"]},
+            "else": {"required": ["changed_pixels", "region_count", "pages"]}
+          }
+        },
+        "changed": {"type": "integer", "minimum": 0},
+        "unchanged": {"type": "integer", "minimum": 0},
+        "dry_run": {"const": true}
+      }
+    }
+  ]
+}

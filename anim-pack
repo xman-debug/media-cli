@@ -1,0 +1,1008 @@
+#!/usr/bin/env python3
+import argparse
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+
+class InputError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise InputError(message)
+
+
+def protect(target, inputs, force):
+    if target.is_symlink():
+        raise InputError(f"出力がシンボリックリンクです {target}")
+    if target.exists():
+        if not target.is_file() or any(target.samefile(src) for src in inputs):
+            raise InputError(f"上書き不可 {target}")
+        if not force:
+            raise InputError(f"既存出力 {target} (--force で置換)")
+
+
+def publish(tmp, out, inputs, force):
+    files = sorted(tmp.iterdir())
+    for f in files:
+        protect(out / f.name, inputs, force)
+    for f in files:
+        if force:
+            os.replace(f, out / f.name)
+        else:
+            os.link(f, out / f.name)
+
+
+def options(p):
+    p.add_argument("--version",action="version",version="%(prog)s 1.19.0")
+    p.add_argument("--force", action="store_true", help="既存出力を置換")
+    p.add_argument("--json", action="store_true", help="標準出力を JSON にする")
+    level = p.add_mutually_exclusive_group()
+    level.add_argument("--quiet",action="store_true",help="通常表示と警告を抑制（JSON・エラーは維持）")
+    level.add_argument("--verbose",action="store_true",help="処理条件を標準エラーに追加")
+    keys = "formats background budget-mb width max-fps input-fps embed-budget-mb prefer keep jobs".split()
+    p.add_argument("--config",type=Path,help="TOML設定（CLI優先） "+", ".join(keys))
+    args = p.parse_args()
+    if args.config is None:
+        return args
+    try:
+        import tomllib
+        with args.config.open("rb") as stream:
+            config = tomllib.load(stream)
+    except ImportError:
+        raise InputError("--config には Python 3.11 以上が必要です")
+    except (OSError,ValueError) as exc:
+        raise InputError(f"設定を読めません {exc}")
+    defaults = []
+    for key,value in config.items():
+        if key not in keys or type(value) not in (str,int,float):
+            raise InputError(f"未対応の設定または型 {key}")
+        defaults.append(f"--{key}={value}")
+    # Reuse argparse's converters and choices. CLI store actions win.
+    return p.parse_args(defaults+sys.argv[1:])
+
+
+import subprocess
+
+
+def run(*cmd):
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode:
+        raise InputError(r.stderr.decode(errors="replace").strip()[:240] or "デコード失敗")
+    return r.stdout
+
+
+def probe(path, stream):
+    if not path.stat().st_size:
+        raise InputError(f"空のファイルです {path}")
+    data = run("ffprobe", "-v", "error", "-select_streams", stream,
+               "-show_streams", "-show_format", "-of", "json", str(path.resolve()))
+    info = json.loads(data)
+    suffix = path.suffix.lower()
+    detected = info["format"]["format_name"].split(",")
+    if suffix in {".mp4",".mov",".avi",".mkv",".webm"} and ('matroska' if suffix=='.mkv' else suffix[1:]) not in detected:
+        raise InputError(f"拡張子と内容が一致しません {path} ({detected[0]})")
+    streams = info["streams"]
+    if not streams:
+        raise InputError("対象ストリームがありません")
+    return streams[0]
+
+from bisect import bisect_right
+from base64 import b64encode
+from fractions import Fraction
+import re
+from PIL import Image, ImageChops
+
+LIMIT = 240
+PIXELS = 48000000
+SHEET_LIMIT = 4096
+EXT = {".gif", ".webp", ".png", ".apng", ".jpg", ".jpeg", ".bmp"}
+
+
+def fit_pixels(w, h, n):
+    if w * h * n <= PIXELS:
+        return w, h
+    scale = math.sqrt(PIXELS / (w * h * n))
+    dw = max(1, int(w * scale))
+    dh = max(1, int(h * scale))
+    while dw * dh * n > PIXELS and (dw > 1 or dh > 1):
+        if dw >= dh and dw > 1:
+            dw -= 1
+        elif dh > 1:
+            dh -= 1
+    return dw, dh
+
+
+def guard(n, w, h):
+    if min(w,h)<1 or max(w,h)>32768:
+        raise InputError("画像・動画の各辺は1〜32768pxです")
+    if n > LIMIT:
+        raise InputError("処理上限超過 (240フレーム / 合計4800万画素)。短縮・縮小してください")
+
+
+def crop_area(a,w,h):
+    x = y = 0
+    if getattr(a,"crop",None) is not None:
+        if not re.fullmatch(r"[0-9]{1,5}(:[0-9]{1,5}){3}",a.crop):
+            raise InputError("--crop は W:H:X:Y の整数です")
+        cw,ch,x,y = map(int,a.crop.split(":"))
+        if not cw or not ch or x+cw>w or y+ch>h:
+            raise InputError("--crop は画像内の正の寸法で指定してください")
+        w,h = cw,ch
+    if getattr(a,"aspect",None) is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,4}:[1-9][0-9]{0,4}",a.aspect):
+            raise InputError("--aspect は正整数 W:H です")
+        ratio = Fraction(*map(int,a.aspect.split(":")))
+        u,v = ratio.numerator,ratio.denominator
+        k = min(w//u,h//v)
+        if not k:
+            raise InputError("--aspect の比率が切り抜き範囲に収まりません")
+        x += (w-k*u)//2
+        y += (h-k*v)//2
+        w,h = k*u,k*v
+    return w,h,x,y
+
+
+def load(a):
+    dry_run = getattr(a,"dry_run",False)
+    begin = getattr(a,"start",None)
+    finish = getattr(a,"end",None)
+    clip = begin is not None or finish is not None
+    src = a.input
+    if src.is_dir():
+        def key(p):
+            return [int(s) if s.isdigit() else s for s in re.split(r"([0-9]+)", p.name)]
+        files = sorted(sorted(p for p in src.iterdir() if p.suffix.lower() in EXT and p.is_file()), key=key)
+        if not files or len(files) > LIMIT:
+            raise InputError("連番は1〜240枚指定してください")
+        if src.resolve() == a.out.resolve():
+            raise InputError("連番と出力は別フォルダにしてください")
+    elif src.is_file():
+        files = [src]
+    else:
+        raise InputError("入力がありません")
+    frames, ends = [], []
+    timing_warning = None
+    images = src.is_dir() or src.suffix.lower() in EXT
+    if images:
+        total = 0
+        for path in files:
+            if not path.is_file() or not path.stat().st_size:
+                raise InputError(f"ファイルがないか空です {path}")
+            with Image.open(path) as im:
+                suffix = path.suffix.lower()
+                expected = Image.registered_extensions().get(suffix)
+                if expected and im.format!=expected:
+                    raise InputError(f"拡張子と画像形式が一致しません {path} ({im.format})")
+                start = int(bool(im.info.get("default_image"))) if not src.is_dir() else 0
+                for i in range(start, start + LIMIT + 1):
+                    if i and src.is_dir():
+                        break
+                    try:
+                        im.seek(i)
+                    except EOFError:
+                        break
+                    guard(len(frames)+1, *im.size)
+                    if frames and im.size != (frames[0] if dry_run else frames[0].size):
+                        raise InputError("画像の寸法が不一致です")
+                    frames.append(im.size if dry_run else im.convert("RGBA"))
+                    ms = 1000/a.input_fps if src.is_dir() else im.info.get("duration") or 1000/a.input_fps
+                    total += ms
+                    ends.append(total)
+    else:
+        s = probe(src, "v:0")
+        w, h = s["width"], s["height"]
+        angle = next((float(x["rotation"]) for x in s.get("side_data_list",[]) if "rotation" in x),
+                     float(s.get("tags",{}).get("rotate",0)))
+        if angle%90:
+            raise InputError("動画の回転は90度単位のみ対応")
+        if angle%180:
+            w,h = h,w
+        guard(int(s.get("nb_frames", 1)), w, h)
+        count = LIMIT
+        cw,ch,x,y = crop_area(a,w,h)
+        intervals = ["-read_intervals",f"%+#{count+1}"] if dry_run or clip else []
+        info = run("ffprobe","-v","error","-select_streams","v:0","-show_frames",*intervals,
+                   "-show_entries","frame=best_effort_timestamp_time,pkt_duration_time,duration_time",
+                   "-of","json",str(src.resolve()))
+        records = json.loads(info)["frames"]
+        n = len(records)
+        guard(n,w,h)
+        if not n:
+            raise InputError("動画が空です")
+        total = float(s["duration"])*1000 if "duration" in s else 1000*n/float(Fraction(s["avg_frame_rate"]))
+        ends = [total*(i+1)/n for i in range(n)]
+        try:
+            if len(records)!=n or n<2:
+                raise ValueError
+            def timestamp(record):
+                return float(record["best_effort_timestamp_time"])*1000
+            first = timestamp(records[0])
+            if "duration" not in s:
+                last = records[-1]
+                end = timestamp(last)-first+1000*float(last.get("duration_time") or last["pkt_duration_time"])
+                if 0 < end <= 60000:
+                    total = end
+                    ends = [total*(i+1)/n for i in range(n)]
+            marks = [timestamp(f)-first for f in records[1:]]
+            marks.append(total)
+            if len(marks)!=n or not all(x<y for x,y in zip([0]+marks,marks)):
+                raise ValueError
+            ends = marks
+        except (KeyError,ValueError,IndexError,TypeError):
+            timing_warning = "動画時刻が不明のため等間隔で推定"
+        trim = None
+        n_eff = n
+        if clip and ends:
+            from bisect import bisect_right, bisect_left
+            lo = (begin or 0)*1000
+            hi = ends[-1] if finish is None else finish*1000
+            if not 0 <= lo < hi <= ends[-1]+1e-6 or lo >= ends[-1]:
+                raise InputError("入力内で 0 ≤ --start < --end を指定してください")
+            hi = min(hi,ends[-1])
+            first = bisect_right(ends,lo)
+            stop = bisect_left(ends,hi)+1
+            if stop-first < 2:
+                raise InputError("指定区間は2フレーム未満です")
+            trim = f"trim=start_frame={first}:end_frame={stop}"
+            n_eff = stop-first
+            ends = [min(t,hi)-lo for t in ends[first:stop]]
+        dw,dh = fit_pixels(cw,ch,n_eff)
+        if (dw,dh)!=(cw,ch):
+            a._scale_warning = f"処理上限超過のため {cw}×{ch} から {dw}×{dh} に自動縮小しました"
+        if dry_run:
+            frames = [(dw,dh)]*n_eff
+        else:
+            chain = [trim] if trim else []
+            if (cw,ch)!=(w,h):
+                chain.append(f"format=rgba,crop={cw}:{ch}:{x}:{y}:exact=1")
+            if (dw,dh)!=(cw,ch):
+                chain.append(f"scale={dw}:{dh}:flags=lanczos")
+            filters = ["-vf",",".join(chain)] if chain else []
+            raw = run("ffmpeg", "-v", "error", "-xerror", "-i", str(src.resolve()),
+                      "-map", "0:v:0", *filters, "-vsync", "0", "-frames:v", str(count+1),
+                      "-pix_fmt", "rgba", "-f", "rawvideo", "-")
+            size = dw*dh*4
+            dn = len(raw)//size
+            guard(dn,dw,dh)
+            frames = [Image.frombytes("RGBA",(dw,dh),raw[i:i+size]) for i in range(0,len(raw),size)]
+            if clip and len(frames)!=n_eff:
+                raise InputError("動画の区間とフレーム数が一致しません")
+    if images and clip and ends:
+        from bisect import bisect_right, bisect_left
+        lo = (begin or 0)*1000
+        hi = ends[-1] if finish is None else finish*1000
+        if not 0 <= lo < hi <= ends[-1]+1e-6 or lo >= ends[-1]:
+            raise InputError("入力内で 0 ≤ --start < --end を指定してください")
+        hi = min(hi,ends[-1])
+        first = bisect_right(ends,lo)
+        stop = bisect_left(ends,hi)+1
+        if stop-first < 2:
+            raise InputError("指定区間は2フレーム未満です")
+        frames = frames[first:stop]
+        ends = [min(t,hi)-lo for t in ends[first:stop]]
+    if len(frames)<2 or not 0 < ends[-1] <= 60000:
+        raise InputError("2フレーム以上、60秒以内で指定してください")
+    if images:
+        w,h = frames[0] if dry_run else frames[0].size
+        cw,ch,x,y = crop_area(a,w,h)
+        if (cw,ch)!=(w,h):
+            for i,f in enumerate(frames):
+                frames[i] = (cw,ch) if dry_run else f.crop((x,y,x+cw,y+ch))
+        dw,dh = fit_pixels(cw,ch,len(frames))
+        if (dw,dh)!=(cw,ch):
+            frames = [(dw,dh)]*len(frames) if dry_run else [f.resize((dw,dh),Image.Resampling.LANCZOS) for f in frames]
+            a._scale_warning = f"処理上限超過のため {cw}×{ch} から {dw}×{dh} に自動縮小しました"
+    return frames, ends, files, timing_warning
+
+
+def sprite(path, seq, ms, marks, loops=0):
+    w,h = seq[0].size
+    cols = min(len(seq), max(1, math.ceil(math.sqrt(len(seq)*h/w))))
+    size = (cols*w, math.ceil(len(seq)/cols)*h)
+    if max(size)>SHEET_LIMIT:
+        raise ValueError(f"シート {size[0]}×{size[1]} は各辺上限 {SHEET_LIMIT}px 超過")
+    sheet = Image.new("RGBA",size)
+    for i,frame in enumerate(seq):
+        x,y = i%cols*w, i//cols*h
+        sheet.paste(frame,(x,y))
+    sheet.save(path)
+    name = path.stem
+    repeat = f"{loops} forwards" if loops else "infinite"
+    css = (f".{name}{{width:min({w}px,100%);aspect-ratio:{w}/{h};"
+           f"background:url('{path.name}') no-repeat;background-size:{cols*100}% auto;"
+           f"animation:{name} {ms}ms steps(1,end) {repeat}}}")
+    # Percent offsets use the difference between tile and sheet dimensions.
+    rows = sheet.height//h
+    keys = [f"{100*([0]+marks)[i]/ms:.8f}%{{background-position:{100*(i%cols)/max(cols-1,1):.8f}% "
+            f"{100*(i//cols)/max(rows-1,1):.8f}%}}" for i in range(len(seq))]
+    last = keys[-1] if loops else keys[0]
+    final = "100%"+last.split("%",1)[1]
+    path.with_suffix(".css").write_text(css+f"@keyframes {name}{{"+''.join(keys)+final+"}")
+    with Image.open(path) as im:
+        im.load()
+        if im.size != sheet.size:
+            raise ValueError("シート寸法不一致")
+        for i,f in enumerate(seq):
+            x,y = i%cols*w, i//cols*h
+            if im.crop((x,y,x+w,y+h)).tobytes()!=f.tobytes():
+                raise ValueError("シート再読込不一致")
+
+
+def encode_avif(path,seq,marks,streams):
+    n,ms = len(seq),marks[-1]
+    w,h = seq[0].size
+    import hashlib
+    alpha = any(f.getchannel("A").getextrema()[0]<255 for f in seq)
+    options = []
+    rate = f"{n*1000}/{ms}"
+    if any(abs(t-ms*i/n)>1 for i,t in enumerate(marks,1)):
+        # Millisecond packet clock. Include the last duration explicitly.
+        rate = "1000"
+        def lookup(values):
+            return "+".join(f"{v}*eq(N\\,{i})" for i,v in enumerate(values))
+        start = [0]+marks[:-1]
+        delays = [b-a for a,b in zip(start,marks)]
+        timing = f"setts=ts={lookup(start)}:duration={lookup(delays)}"
+        if len(timing)>100000:
+            raise ValueError("AVIF 可変間隔の時刻式が長すぎます")
+        options += ["-bsf:v",timing]
+    if alpha:
+        digest = hashlib.sha256()
+        options += ["-filter_complex","[0:v]split[c][a];[a]alphaextract[m]",
+                    "-map","[c]","-map","[m]","-crf:v:1","0"]
+    with tempfile.TemporaryFile(dir=path.parent) as raw:
+        for frame in seq:
+            if alpha:
+                digest.update(frame.getchannel("A").tobytes())
+            raw.write((frame if alpha else frame.convert("RGB")).tobytes())
+        raw.seek(0)
+        result = subprocess.run(["ffmpeg","-v","error","-f","rawvideo","-pix_fmt","rgba" if alpha else "rgb24",
+            "-s",f"{w}x{h}","-framerate",rate,"-i","pipe:0",*options,
+            "-c:v","libaom-av1","-threads","2","-cpu-used","8","-crf:v:0","30",
+            "-pix_fmt:v:0","yuv420p","-loop","0",path],stdin=raw,capture_output=True)
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors="replace")[:200])
+    # Some demuxers also expose the cover as a one-frame stream.
+    frames = json.loads(run("ffprobe","-v","error","-show_entries",
+        "frame=stream_index,pts_time,duration_time,width,height,pix_fmt","-of","json",path))["frames"]
+    groups = {}
+    for frame in frames:
+        groups.setdefault(frame["stream_index"],[]).append(frame)
+    valid = {}
+    for stream,group in groups.items():
+        if len(group)!=n or any((f["width"],f["height"])!=(w,h) for f in group):
+            continue
+        starts = [float(f["pts_time"])*1000 for f in group]
+        ends = [t+1000*float(f["duration_time"]) for t,f in zip(starts,group)]
+        if any(abs(a-b)>1 for a,b in zip(starts+ends,[0]+marks[:-1]+marks)):
+            continue
+        valid[group[0]["pix_fmt"]=="gray"] = (stream,starts,ends[-1])
+    if False not in valid or (alpha and True not in valid):
+        raise ValueError("AVIF フレーム数・寸法・時刻不一致")
+    color,starts,end = valid[False]
+    mask = valid[True][0] if alpha else None
+    if alpha:
+        checksum = run("ffmpeg","-v","error","-i",path,"-map",f"0:{mask}",
+                       "-fps_mode","passthrough","-f","hash","-hash","sha256","-")
+        if checksum.strip()!=b"SHA256="+digest.hexdigest().encode():
+            raise ValueError("AVIF 透過面不一致")
+    streams[path] = color,mask
+    return starts,path.stat().st_size,end
+
+
+def avif_samples(path,tracks,dim,picks):
+    color,mask = tracks
+    select = "+".join(f"eq(n\\,{i})" for i in picks)
+    def decode(stream,mode,pix):
+        raw = run("ffmpeg","-v","error","-i",path,"-map",f"0:{stream}","-vf","select="+select,
+                  "-fps_mode","passthrough","-pix_fmt",pix,"-f","rawvideo","-")
+        stride = len(mode)*dim[0]*dim[1]
+        if len(raw)!=stride*len(picks):
+            raise InputError("AVIF 復号枚数不一致")
+        return {i:Image.frombytes(mode,dim,raw[j*stride:(j+1)*stride]) for j,i in enumerate(picks)}
+    samples = decode(color,"RGB","rgb24")
+    if mask is not None:
+        for i,plane in decode(mask,"L","gray").items():
+            samples[i].putalpha(plane)
+    return samples
+
+
+def encode(path, fmt, seq, q, marks, loops=0):
+    ms = marks[-1]
+    n = len(seq)
+    starts = [0] + marks[:-1]
+    duration = ms
+    if fmt=="sprite":
+        sprite(path,seq,ms,marks,loops)
+        with Image.open(path) as sheet:
+            w,h = seq[0].size
+            cols = sheet.width//w
+            for i,frame in enumerate(seq):
+                x,y = i%cols*w,i//cols*h
+                alpha = sheet.crop((x,y,x+w,y+h)).getchannel("A")
+                if ImageChops.difference(alpha,frame.getchannel("A")).getbbox():
+                    raise ValueError("sprite 透過不一致")
+    else:
+        delays = [y-x for x,y in zip([0]+marks,marks)]
+        expected = loops
+        tolerance = 10 if fmt=="gif" else 1
+        if fmt=="gif":
+            # GIF counts repeats after the first play. No loop extension means once.
+            expected = None if loops==1 else max(0,loops-1)
+            with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+                files = []
+                for i, frame in enumerate(seq):
+                    files.append(Path(folder)/f"{i:08}.png")
+                    frame.save(files[-1])
+                run("gifski","--fps",str(n*1000/ms),"--quality",str(q),
+                    "--width",str(seq[0].width),"--height",str(seq[0].height),
+                    "--repeat",str(-1 if expected is None else expected),"-o",path,*files)
+        else:
+            seq[0].save(path, format="WEBP" if fmt=="webp" else "PNG", save_all=True,
+                        append_images=seq[1:], loop=loops, duration=delays, quality=q, lossless=q==100)
+        with Image.open(path) as im:
+            if im.n_frames!=n or im.info.get("loop")!=expected:
+                raise ValueError(f"フレーム数またはループ不一致 ({im.n_frames}/{n})")
+            duration = 0
+            for i,f in enumerate(seq):
+                im.seek(i)
+                im.load()
+                starts[i] = duration
+                duration += im.info["duration"]
+                if abs(duration-marks[i])>tolerance or im.info["duration"]<=0:
+                    raise ValueError("フレーム時刻不一致")
+                if im.size!=f.size or ImageChops.difference(im.convert("RGBA").getchannel("A"),f.getchannel("A")).getbbox():
+                    raise ValueError("寸法または透過不一致")
+            if abs(duration-ms)>tolerance:
+                raise ValueError("再生時間不一致")
+    size = path.stat().st_size
+    if size<=0:
+        raise ValueError("空の出力")
+    return starts, size + (path.with_suffix(".css").stat().st_size if fmt=="sprite" else 0), duration
+
+
+def sample_pairs(path, fmt, dim, frames, indices, streams):
+    # Compare the same source instants, including resolution loss.
+    w,h = frames[0].size
+    scale = min(1,512/max(w,h))
+    w,h = (max(8,round(v*scale)) for v in (w,h))
+    data = bytearray()
+    picks = sorted({0,len(indices)//2,len(indices)-1})
+    if fmt=="avif":
+        samples = avif_samples(path,streams[path],dim,picks)
+    with (nullcontext() if fmt=="avif" else Image.open(path)) as im:
+        for i in picks:
+            if fmt=="avif":
+                decoded = samples[i]
+            elif fmt=="sprite":
+                a,b = dim
+                cols = im.width//a
+                x,y = i%cols*a,i//cols*b
+                decoded = im.crop((x,y,x+a,y+b))
+            else:
+                im.seek(i)
+                decoded = im.convert("RGBA")
+            pair = Image.new("RGB",(2*w,h),"white")
+            for x,f in ((0,frames[indices[i]]),(w,decoded)):
+                tile = f.convert("RGBA").resize((w,h),Image.Resampling.LANCZOS)
+                pair.paste(tile,(x,0),tile)
+            data.extend(pair.tobytes())
+    return w,h,data
+
+
+def measure_batch(batch):
+    # Separate filter summaries preserve FFmpeg's rounding across frames.
+    w,h,_ = batch[0]
+    labels = "".join(f"[in{i}]" for i in range(len(batch)))
+    graph = f"format=gbrp,split={len(batch)}{labels}"
+    data = bytearray()
+    for i,(_,_,chunk) in enumerate(batch):
+        start = len(data)//(6*w*h)
+        data.extend(chunk)
+        end = len(data)//(6*w*h)
+        graph += (f";[in{i}]trim=start_frame={start}:end_frame={end},split[a{i}][b{i}];"
+                  f"[a{i}]crop={w}:{h}:0:0[l{i}];[b{i}]crop={w}:{h}:{w}:0[r{i}];"
+                  f"[l{i}][r{i}]ssim@q{i}")
+        if i+1<len(batch):
+            graph += ",nullsink"
+    result = subprocess.run(["ffmpeg","-hide_banner","-nostats","-filter_threads","1",
+        "-f","rawvideo","-pixel_format","rgb24","-video_size",f"{2*w}x{h}",
+        "-i","pipe:0","-vf",graph,"-f","null","-"],input=data,capture_output=True)
+    scores = {int(i):float(value) for i,value in
+              re.findall(rb"ssim@q(\d+) [^\n]*All:([-0-9.]+)",result.stderr)}
+    if result.returncode or set(scores)!=set(range(len(batch))):
+        raise RuntimeError("FFmpeg ssim 計測失敗")
+    return [scores[i] for i in range(len(batch))]
+
+
+def score_rows(rows,tmp,dim,frames,indices,cap,warnings,streams):
+    for offset in range(0,len(rows),4):
+        group = rows[offset:offset+4]
+        try:
+            scores = measure_batch([sample_pairs(tmp/r["file"],r["format"],dim,frames,indices,streams)
+                                    for r in group])
+        except (InputError,OSError,RuntimeError) as e:
+            if len(group)>1:
+                for row in group:
+                    score_rows([row],tmp,dim,frames,indices,cap,warnings,streams)
+            else:
+                warnings.append(f"{group[0]['file']} SSIM取得不可 {e}")
+            continue
+        for row,score in zip(group,scores):
+            row.update(ssim=score,balanced_score=round(.75*score+.25*row["frames"]/cap,8))
+
+
+def qualities(fmt, rows, budget):
+    if fmt=="avif":
+        yield 70  # fixed CRF 30
+        return
+    if fmt not in ("webp","gif"):
+        yield 100
+        return
+    start = len(rows)
+    yield from (100,82,56)
+    # Only refine a bracket with an affordable lower endpoint.
+    sizes = {r["quality"]:r["bytes"] for r in rows[start:]}
+    low = max((q for q,b in sizes.items() if b<=budget),default=0)
+    if low not in (56,82):
+        return
+    high = 82 if low==56 else 100
+    while high-low>1:
+        q = (low+high)//2
+        before = len(rows)
+        yield q
+        if len(rows)>before and rows[-1]["bytes"]<=budget:
+            low = q
+        else:
+            high = q
+
+
+def preview(tmp, best, *, empty=False):
+    path = tmp/best["file"]
+    data = "data:image/"+path.suffix[1:]+";base64,"+b64encode(b"" if empty else path.read_bytes()).decode()
+    html = ('<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>Animation preview</title><style>body{margin:0;background:#222;display:grid;grid-template-columns:100%;'
+            'min-height:100svh;place-items:center}img{max-width:100%;height:auto}main{width:100%;display:grid;justify-items:center;grid-template-columns:100%}h1{position:absolute;clip-path:inset(100%)}</style>')
+    body = '<body><main><h1>アニメーション</h1>'
+    if best["format"]=="sprite":
+        html += '<style>'+path.with_suffix(".css").read_text().replace(path.name,data)+'</style>'
+        body += f'<div class="{path.stem}"></div>'
+    else:
+        body += f'<img alt="preview" src="{data}">'
+    poster = tmp/"poster.png"
+    if poster.exists():
+        png = b64encode(poster.read_bytes()).decode()
+        html += "<style>details{color:white;text-align:center;max-width:100%}summary{padding:14px;cursor:pointer}</style>"
+        html += ('<style>@media (prefers-reduced-motion:reduce){main>img,main>div,summary'
+                 '{display:none!important;animation:none!important}}</style>')
+        body += ('<details open>'
+                 '<summary>再生できない場合は静止画を表示</summary>'
+                 f'<img alt="代表フレーム" src="data:image/png;base64,{png}"></details>'
+                 '<script>const anim=document.querySelector("main>img");'
+                 'const motion=matchMedia("(prefers-reduced-motion: reduce)");'
+                 'function sync(){document.querySelector("details").open=motion.matches||!!anim?.hidden}'
+                 'sync();motion.addEventListener("change",sync);'
+                 'if(anim){function fallback(){anim.hidden=true;document.querySelector("details").open=true}'
+                 'anim.onerror=fallback;if(anim.complete&&!anim.naturalWidth)fallback()}</script>')
+    content = (html+"</head>"+body+"</main></body></html>").encode()
+    if empty:
+        return len(content)
+    (tmp/"preview.html").write_bytes(content)
+
+
+def main():
+    p = Parser(description="容量内で fps → 幅 → 品質の順にループ素材を選択")
+    p.add_argument("input",nargs="+",type=Path,help="動画、GIF、WebP、APNG、連番フォルダ")
+    p.add_argument("--out",type=Path,default=Path("packed"),help="出力先 (packed)")
+    p.add_argument("--loops",type=int,default=0,help="総再生回数 1〜65535、0 は無限（既定）。有限時はAVIF除外")
+    p.add_argument("--formats",default="webp,apng,sprite",help="webp,apng,sprite,gif,avif の部分集合")
+    p.add_argument("--budget-mb",type=float,default=8,help="素材の上限 MiB (8)")
+    p.add_argument("--crop",metavar="W:H:X:Y",help="左上原点で切り抜き（px）")
+    p.add_argument("--aspect",metavar="W:H",help="切り抜き後に指定比率で中央を抽出")
+    p.add_argument("--width",type=int,help="幅の上限 px")
+    p.add_argument("--max-fps",type=float,default=30,help="出力 fps 上限 (30)")
+    p.add_argument("--input-fps",type=float,default=24,help="連番 fps (24)")
+    p.add_argument("--speed",type=float,default=1.,help="区間選択後の再生倍率（正数、既定1）")
+    p.add_argument("--hold-first-ms",type=int,default=0,help="速度変更後の先頭に追加する保持時間（ミリ秒）")
+    p.add_argument("--hold-last-ms",type=int,default=0,help="末尾（往復時は折返し）に追加する保持時間（ミリ秒）")
+    p.add_argument("--ping-pong",action="store_true",help="両端を重ねず往復する（逆順指定の後）")
+    p.add_argument("--reverse",action="store_true",help="各コマの表示時間を保って逆順にする")
+    p.add_argument("--loop-xfade",type=float,metavar="SECONDS",help="末尾SECONDS秒を先頭にクロスフェードしてループ継ぎ目を消す")
+    p.add_argument("--start",type=float,help="切り出し開始秒（先頭基準）")
+    p.add_argument("--end",type=float,help="切り出し終了秒（含まない）")
+    p.add_argument("--background",metavar="#RRGGBB",help="透明部分を指定色に合成（既定は透過を維持）")
+    p.add_argument("--poster",action="store_true",help="中央コマを poster.png に保存（素材予算外、埋込時はHTML予算内）")
+    p.add_argument("--embed-html",action="store_true",help="推奨を preview.html に埋め込む")
+    p.add_argument("--embed-budget-mb",type=float,help="埋込HTML全体の上限 MiB（生成も有効化）")
+    p.add_argument("--dry-run",action="store_true",help="入力と初期候補の表示のみ（保存なし）")
+    p.add_argument("--prefer",choices=["smooth","quality","small","balanced"],default="smooth",
+                   help="推奨の優先順（滑らかさ、幅・設定品質、容量、SSIMと枚数の均衡）")
+    p.add_argument("--keep",default="all",help="all（既定）、recommended、topN（例 top3）")
+    p.add_argument("--jobs",type=int,default=1,help="同時に処理する枚数候補の数 (既定1)")
+    p.add_argument("--batch",action="store_true",help="複数入力を順に変換（表はstderr、JSONはstdout）")
+    p.add_argument("--save-failed",type=Path,help="一括の失敗番号・名前をJSON保存")
+    p.add_argument("--retry-failed",type=Path,help="同じ一括入力から失敗一覧の項目だけ再処理")
+    a = options(p)
+    if (a.save_failed or a.retry_failed) and (not a.batch or getattr(a,"dry_run",False)):
+        raise InputError("失敗一覧には --batch が必要です（dry-run不可）")
+    if a.batch:
+        return batch(a)
+    if len(a.input)!=1:
+        raise InputError("複数入力には --batch が必要です")
+    a.input = a.input[0]
+    result = convert(a)
+    if a.json:
+        print(json.dumps(result,ensure_ascii=False))
+    return 0 if a.dry_run or result["candidates"] else 1
+
+
+def retry_plan(a, tool, inputs, jobs, root):
+    # Only select existing jobs. Never take paths or command lines from JSON.
+    context = dict(tool=tool, inputs=[str(p.absolute()) for p in inputs])
+    if a.retry_failed:
+        try:
+            with a.retry_failed.open(encoding="utf-8") as stream:
+                saved = json.load(stream)
+        except (OSError,ValueError) as exc:
+            raise InputError(f"失敗一覧を読めません {exc}")
+        if root.resolve() in a.retry_failed.resolve().parents:
+            raise InputError("失敗一覧は出力先の外に置いてください")
+        if not isinstance(saved,dict) or any(saved.get(k)!=v for k,v in context.items()):
+            raise InputError("失敗一覧のツールまたは入力順が一致しません")
+        keys = saved.get("failed")
+        if (not isinstance(keys,list) or any(type(k) not in (int,str) or k not in jobs for k in keys)
+                or len(set(keys))!=len(keys)):
+            raise InputError("失敗一覧の番号または名前が不正です")
+        jobs = {k:jobs[k] for k in keys}
+    if a.save_failed:
+        target = a.save_failed.resolve()
+        for path in [*inputs,root,a.config,a.retry_failed]:
+            if path and Path(os.path.realpath(path)) in (target,*target.parents):
+                raise InputError("失敗一覧は入力・出力と別の場所に保存してください")
+        protect(a.save_failed,[p for p in [*inputs,a.config,a.retry_failed] if p and p.exists()],a.force)
+        a.save_failed.parent.mkdir(parents=True,exist_ok=True)
+    return jobs,context
+
+
+def save_failures(a, context, jobs, rows):
+    if a.save_failed:
+        keys = [k for k,row in zip(jobs,rows) if "error" in row]
+        with tempfile.TemporaryDirectory(dir=a.save_failed.parent) as tmp:
+            (Path(tmp)/a.save_failed.name).write_text(json.dumps(dict(**context,failed=keys))+"\n",encoding="utf-8")
+            publish(Path(tmp),a.save_failed.parent,[p for p in [a.config,a.retry_failed] if p],a.force)
+
+
+def check_destination(root, folder, sources):
+    # Check lexical parents before resolving, including dangling links.
+    if any(part.is_symlink() for part in (folder,*folder.parents)):
+        raise InputError("出力経路にシンボリックリンクがあります")
+    dest = folder.resolve()
+    if root.resolve() in sources or any(dest==src or dest in src.parents for src in sources):
+        raise InputError("出力先が入力と重複しています")
+
+
+def batch(a):
+    if not 0<a.budget_mb<1e9:
+        raise InputError("素材予算が範囲外です")
+    rows = []
+    failed = missing = 0
+    # A broken link must fail only its own conversion.
+    sources = {Path(os.path.realpath(src)) for src in a.input}
+    if a.config:
+        sources.add(a.config.resolve())
+    for src in a.input:
+        if src.is_dir():
+            try:
+                sources.update(Path(os.path.realpath(f)) for f in src.iterdir()
+                               if f.is_symlink() and f.suffix.lower() in EXT)
+            except OSError:
+                # The conversion reports unreadable directories per item.
+                continue
+    if not a.quiet:
+        print("入力\t予算(B)\t推奨\t容量(B)\t結果",file=sys.stderr)
+    jobs,context = retry_plan(a,"anim-pack",a.input,dict(enumerate(a.input,1)),a.out or Path("loops"))
+    for i,src in jobs.items():
+        out = a.out/f"{i:04d}"
+        row = dict(input=str(src),out=str(out),budget_bytes=int(a.budget_mb*1048576),recommended=None)
+        try:
+            check_destination(a.out,out,sources)
+            item = argparse.Namespace(**vars(a))
+            item.input,item.out,item.json = src,out,True
+            result = convert(item)
+            row.update(poster=result.get("poster"),recommended=result.get("recommended"),warnings=result["warnings"],
+                       candidate_count=len(result["candidates"]),embed_budget_bytes=result.get("embed_budget_bytes"))
+            if not a.dry_run and not row["candidate_count"]:
+                raise InputError("変換候補なし")
+            row["status"] = "dry-run" if a.dry_run else ("ok" if row["recommended"] else "no-match")
+            missing += row["status"]=="no-match"
+        except Exception as exc:
+            failed += 1
+            row.update(status="error",error=str(exc) or type(exc).__name__)
+        rows.append(row)
+        best = row["recommended"] or {}
+        if not a.quiet:
+            print(src,row["budget_bytes"],best.get("file","-"),best.get("bytes","-"),
+              row.get("error",row["status"]),sep="\t",file=sys.stderr)
+    save_failures(a,context,jobs,rows)
+    print(json.dumps(dict(**({"dry_run":True} if a.dry_run else {}),total=len(rows),failed=failed,no_match=missing,items=rows),ensure_ascii=False))
+    return 2 if failed else int(bool(missing))
+
+
+def convert(a):
+    if a.background is not None and not re.fullmatch("#[0-9a-fA-F]{6}",a.background):
+        raise InputError("--background は #RRGGBB で指定してください")
+    if a.jobs<1:
+        raise InputError("--jobs は正の整数です")
+    if a.keep not in ("all","recommended") and not re.fullmatch("top[1-9][0-9]{0,8}",a.keep):
+        raise InputError("--keep は all, recommended, topN を指定してください")
+    embed_limit = None
+    if a.embed_budget_mb is not None:
+        if not 0<a.embed_budget_mb<1e9:
+            raise InputError("HTML予算が不正です")
+        embed_limit = int(a.embed_budget_mb*1048576)
+        a.embed_html = True
+    hold = a.hold_first_ms + a.hold_last_ms
+    if min(a.hold_first_ms,a.hold_last_ms)<0 or hold>60000:
+        raise InputError("保持時間は非負の整数で合計60000ms以内です")
+    if not 0<=a.loops<=65535:
+        raise InputError("--loops は 0〜65535 を指定してください")
+    formats = list(dict.fromkeys(a.formats.split(",")))
+    if set(formats)-{"webp","apng","sprite","gif","avif"} or (a.width is not None and a.width<1) or not all(
+            0<x<1e9 for x in [a.budget_mb,a.max_fps,a.input_fps,a.speed]):
+        raise InputError("形式または数値範囲が不正です")
+    if a.out.exists() and not a.out.is_dir():
+        raise InputError("出力先はディレクトリです")
+    try:
+        frames,ends,files,timing_warning = load(a)
+    except (OSError,ValueError,ArithmeticError,KeyError,SyntaxError,EOFError,Image.DecompressionBombError) as e:
+        raise InputError(f"入力を読み込めません {a.input} {e}")
+    if a.background is not None and not a.dry_run:
+        base = Image.new("RGBA",frames[0].size,a.background)
+        for i,frame in enumerate(frames):
+            frames[i] = Image.alpha_composite(base,frame)
+        del base,frame
+    # Raw RGBA has no PTS. Keep each display interval with its frame.
+    if a.reverse:
+        frames.reverse()
+        ends = [ends[-1]-t for t in reversed([0]+ends[:-1])]
+    if a.ping_pong:
+        n_pp = 2*len(frames)-2
+        pw,ph = frames[0] if a.dry_run else frames[0].size
+        guard(n_pp, pw, ph)
+        dw,dh = fit_pixels(pw, ph, n_pp)
+        if (dw,dh)!=(pw,ph):
+            frames = [(dw,dh)]*len(frames) if a.dry_run else [f.resize((dw,dh),Image.Resampling.LANCZOS) for f in frames]
+            a._scale_warning = f"処理上限超過のため {pw}×{ph} から {dw}×{dh} に自動縮小しました"
+        frames.extend(frames[-2:0:-1])
+        durations = [ends[i]-ends[i-1] for i in range(len(ends)-2,0,-1)]
+        for delay in durations:
+            ends.append(ends[-1]+delay)
+    if a.speed != 1 or a.ping_pong:
+        ends = [t/a.speed for t in ends]
+        if ends[-1]>60000:
+            raise InputError("速度変更後は60秒以内で指定してください")
+    if getattr(a, "loop_xfade", None) is not None:
+        if a.ping_pong or a.reverse:
+            raise InputError("--loop-xfade は --ping-pong・--reverse と併用できません")
+        if not (math.isfinite(a.loop_xfade) and 0 < a.loop_xfade < 1e9):
+            raise InputError("--loop-xfade は正の秒数で指定してください")
+        xfade_ms = a.loop_xfade * 1000
+        total_ms = ends[-1]
+        if not (0 < xfade_ms < total_ms / 2):
+            raise InputError("--loop-xfade は 0 より大きく総時間の半分未満で指定してください")
+        starts = [0.0] + ends[:-1]
+        keep_n = sum(1 for s_t in starts if s_t < total_ms - xfade_ms)
+        if keep_n < 2:
+            raise InputError("クロスフェード後のフレーム数が2未満です")
+        if not a.dry_run:
+            for i in range(keep_n):
+                t_mid = (starts[i] + ends[i]) / 2
+                if t_mid >= xfade_ms:
+                    break
+                t_tail = (total_ms - xfade_ms) + t_mid
+                j = min(len(frames) - 1, bisect_right(ends, t_tail))
+                alpha = t_mid / xfade_ms
+                frames[i] = Image.blend(frames[j], frames[i], alpha)
+        frames = frames[:keep_n]
+        ends = ends[:keep_n]
+    base_ends = ends
+    def held(times):
+        if not hold:
+            return times
+        last = len(times)//2 if a.ping_pong else len(times)-1
+        return [t+a.hold_first_ms+(a.hold_last_ms if i>=last else 0)
+                for i,t in enumerate(times)]
+    ends = held(base_ends)
+    if hold and ends[-1]>60000:
+        raise InputError("保持を含めて60秒以内で指定してください")
+    enc = run("ffmpeg","-hide_banner","-encoders").decode() if set(formats)&{"webp","apng","avif"} else ""
+    warnings, rows = [], []
+    if a.loops and "avif" in formats:
+        formats.remove("avif")
+        warnings.append("avif 除外: 有限の再生回数を検証できません")
+    if "avif" in formats and b"avif" not in run("ffmpeg","-hide_banner","-muxers").split():
+        formats.remove("avif")
+        warnings.append("avif muxer 使用不可")
+    if "gif" in formats and not shutil.which("gifski"):
+        formats.remove("gif")
+        warnings.append("gif 除外: gifski が PATH にありません")
+    if timing_warning:
+        warnings.append(timing_warning)
+    scale_warning = getattr(a, "_scale_warning", None)
+    if scale_warning:
+        warnings.append(scale_warning)
+        if a.json and not a.quiet:
+            print("警告", scale_warning, file=sys.stderr)
+    for fmt,codec in [("webp","libwebp_anim"),("apng","apng"),("avif","libaom-av1")]:
+        if fmt in formats and codec not in enc.split():
+            formats.remove(fmt)
+            warnings.append(codec+" 使用不可")
+    ms = round(ends[-1])
+    uniform_error = max(abs(t-ms*i/len(ends)) for i,t in enumerate(ends,1))
+    if uniform_error>0.5:
+        warnings.append(f"可変間隔を等間隔にすると境界が最大{uniform_error:.3f}msずれます。間引き時は等間隔化")
+    cap = min(len(frames),int(ms*a.max_fps/1000),ms-hold)
+    if a.ping_pong:
+        cap -= cap % 2
+    if cap<2:
+        raise InputError("指定fpsでは2フレーム未満です")
+    w,h = frames[0] if a.dry_run else frames[0].size
+    width = min(w,a.width or w)
+    if a.verbose:
+        print(f"詳細 {a.input} {w}×{h} {len(frames)} frames {ms} ms 上限{cap}枚",file=sys.stderr)
+    budget = int(a.budget_mb*1048576)
+    widths = sorted({width,max(1,width*3//4),max(1,width//2)},reverse=True)
+    counts = sorted({cap,max(2,cap*2//3),max(2,cap//2)},reverse=True)
+    if a.ping_pong:
+        counts = sorted({n-n%2 for n in counts},reverse=True)
+    if a.dry_run:
+        source = dict(file=str(a.input),width=w,height=h,frames=len(frames),duration_ms=ms)
+        for wid in widths:
+            for n in counts:
+                for fmt in formats:
+                    for q in qualities(fmt,[],budget):
+                        ext = "png" if fmt=="sprite" else fmt
+                        rows.append(dict(file=f"{fmt}-{wid}-{n}-{q}.{ext}",format=fmt,width=wid,
+                                         height=max(1,round(h*wid/w)),frames=n,fps=n*1000/ms,quality=q))
+        if not a.json and not a.quiet:
+            print(a.input,f"{w}×{h}",len(frames),"frames",ms,"ms")
+            print("初期候補  fps  品質")
+            for row in rows:
+                print(row["file"],round(row["fps"],3),row["quality"])
+            for warning in warnings:
+                print("警告",warning,file=sys.stderr)
+        return dict(dry_run=True,loops=a.loops,input=source,candidates=rows,warnings=warnings)
+    a.out.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=a.out) as staging:
+        tmp = Path(staging)
+        poster = None
+        if a.poster or a.embed_html:
+            index = len(frames)//2
+            frames[index].save(tmp/"poster.png")
+        if a.poster:
+            poster = dict(file="poster.png",frame=index,bytes=(tmp/"poster.png").stat().st_size)
+            if not a.json and not a.quiet:
+                print("poster.png",poster["bytes"],"bytes（素材予算外）")
+        search_budget = budget
+        if embed_limit is not None and set(formats)&{"webp","gif"}:
+            overhead = preview(tmp,dict(file="empty.webp",format="webp"),empty=True)
+            search_budget = min(budget, (embed_limit-overhead)//4*3)
+        # Each frame count owns its quality search. Join before releasing this width.
+        pool = ThreadPoolExecutor(min(a.jobs,len(counts))) if a.jobs>1 else nullcontext()
+        with pool as executor:
+            for wid in widths:
+                dim = (wid,max(1,round(h*wid/w)))
+                scaled = [f.resize(dim,Image.Resampling.LANCZOS) for f in frames] if wid!=w else frames
+                def generate(n):
+                    rows, warnings, streams = [], [], {}
+                    indices = range(n) if n==len(frames) else [bisect_right(base_ends,i*base_ends[-1]/n) for i in range(n)]
+                    if a.ping_pong and n<len(frames):
+                        # Sample both endpoints and mirror exactly the same interior frames.
+                        outward = [round(i*len(frames)/n) for i in range(n//2+1)]
+                        indices = outward + [len(frames)-i for i in outward[-2:0:-1]]
+                    elif hold and n<len(frames):
+                        indices[-1] = len(frames)-1
+                    seq = [scaled[i] for i in indices]
+                    # Pillow save mutates encoder state on the first image.
+                    if executor:
+                        seq[0] = seq[0].copy()
+                    source = [ends[i-1] if i else 0 for i in indices]
+                    marks = [round(t) for t in ends]
+                    original = n==len(frames) and all(x<y for x,y in zip([0]+marks,marks))
+                    if not original:
+                        marks = held([round((ms-hold)*i/n) for i in range(1,n+1)])
+                    for fmt in formats:
+                        for q in qualities(fmt, rows, search_budget):
+                            ext = "png" if fmt=="sprite" else fmt
+                            path = tmp/f"{fmt}-{wid}-{n}-{q}.{ext}"
+                            try:
+                                if fmt=="avif":
+                                    starts,size,decoded_ms = encode_avif(path,seq,marks,streams)
+                                else:
+                                    starts,size,decoded_ms = encode(path,fmt,seq,q,marks,a.loops)
+                            except (InputError,ValueError,OSError,KeyError,EOFError) as e:
+                                warnings.append(f"{path.name} 除外 {e}")
+                                path.unlink(missing_ok=True)
+                                path.with_suffix(".css").unlink(missing_ok=True)
+                                continue
+                            rows.append(dict(ssim=None,balanced_score=None,file=path.name,format=fmt,frames=n,fps=n*1000/ms,
+                                             max_display_error_ms=max(abs(a-b) for a,b in zip(starts,source)),
+                                             width=wid,height=dim[1],quality=q,original_timing=original,bytes=size,recommended=False))
+                            if fmt=="gif":
+                                rows[-1].update(decoded_duration_ms=decoded_ms, fps=n*1000/decoded_ms,
+                                                original_timing=original and starts+[decoded_ms]==[0]+marks)
+                    score_rows(rows,tmp,dim,frames,indices,cap,warnings,streams)
+                    return rows,warnings
+                ordered_map = executor.map if executor else map
+                for batch, messages in ordered_map(generate,counts):
+                    rows.extend(batch)
+                    warnings.extend(messages)
+        def priority(r):
+            frames,width,quality,size = -r["frames"],-r["width"],-r["quality"],r["bytes"]
+            if a.prefer=="balanced":
+                score = r["balanced_score"]
+                return score is None,-(score or 0),frames,width,size
+            if a.prefer=="quality":
+                return width,quality,frames,size
+            if a.prefer=="small":
+                return size,frames,width,quality
+            return frames,width,quality,size
+        rows.sort(key=priority)
+        best = None
+        html = tmp/"preview.html"
+        for row in rows:
+            if row["bytes"]>budget:
+                continue
+            if a.embed_html:
+                preview(tmp,row)
+                row["embed_bytes"] = html.stat().st_size
+                if embed_limit is not None and row["embed_bytes"]>embed_limit:
+                    html.unlink()
+                    continue
+            best = row
+            break
+        if best:
+            best["recommended"] = True
+
+        else:
+            warnings.append("推奨なし（予算内の有効な候補なし）")
+        ranked = ([best] if best else []) + [r for r in rows if r is not best]
+        limit = len(rows) if a.keep=="all" else (int(best is not None) if a.keep=="recommended" else int(a.keep[3:]))
+        for i,row in enumerate(ranked):
+            row["kept"] = i<limit
+            if not row["kept"]:
+                candidate = tmp/row["file"]
+                candidate.unlink()
+                if row["format"]=="sprite":
+                    candidate.with_suffix(".css").unlink()
+        if a.embed_html and not a.poster:
+            (tmp/"poster.png").unlink()
+        publish(tmp,a.out,files,a.force)
+    if not a.json and not a.quiet:
+        print(f"総時間差 {ms-ends[-1]:+.3f} ms、等間隔化時の最大境界差 {uniform_error:.3f} ms")
+        print("  format   fps   width   quality   SSIM   bytes   最大表示時刻差(ms)   file")
+        for r in rows:
+            print("*" if r["recommended"] else " ",r["format"],round(r["fps"],3),r["width"],r["quality"],r["ssim"],r["bytes"],round(r["max_display_error_ms"],3),r["file"] if r["kept"] else r["file"]+" (未保存)")
+        if best and a.embed_html:
+            print("preview.html",best["embed_bytes"],"bytes")
+        if warnings:
+            print(" / ".join(warnings),file=sys.stderr)
+    return dict(loops=a.loops,poster=poster,prefer=a.prefer,duration_ms=ms,duration_error_ms=ms-ends[-1],uniform_max_error_ms=uniform_error,budget_bytes=budget,embed_budget_bytes=embed_limit,candidates=rows,recommended=best,warnings=warnings)
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print("エラー", " ".join(str(exc).split()) or type(exc).__name__, file=sys.stderr)
+        sys.exit(2 if isinstance(exc, InputError) else 1)
+

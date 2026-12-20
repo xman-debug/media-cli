@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "loop-finder",
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "required": ["start_sample", "end_sample", "start", "end", "length", "score", "bpm", "confidence"],
+      "properties": {
+        "start_sample": {"type": "integer", "minimum": 0},
+        "end_sample": {"type": "integer", "minimum": 0},
+        "start": {"type": "number"},
+        "end": {"type": "number"},
+        "length": {"type": "number"},
+        "score": {"type": "number"},
+        "bpm": {"type": "number"},
+        "confidence": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "requested_samples": {"type": "integer", "minimum": 0},
+        "waveform": {"type": "string"}
+      }
+    },
+    "audio": {
+      "type": "object",
+      "required": [
+        "samples",
+        "rate",
+        "channels",
+        "repeat",
+        "requested_samples",
+        "crossfade_samples",
+        "seconds",
+        "seam_jump_before",
+        "seam_jump_after",
+        "peak",
+        "rms",
+        "format",
+        "clipping"
+      ],
+      "properties": {
+        "samples": {"type": "integer", "minimum": 0},
+        "rate": {"type": "integer", "minimum": 0},
+        "channels": {"type": "integer", "minimum": 0},
+        "repeat": {"type": "integer", "minimum": 0},
+        "requested_samples": {"type": "integer", "minimum": 0},
+        "crossfade_samples": {"type": "integer", "minimum": 0},
+        "seconds": {"type": "number"},
+        "seam_jump_before": {"type": "number"},
+        "seam_jump_after": {"type": "number"},
+        "peak": {"type": "number"},
+        "rms": {"type": "number"},
+        "format": {"enum": ["wav", "mp3", "ogg"]},
+        "clipping": {"type": "boolean"}
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["recommended", "outputs", "warnings", "status", "candidates", "output"],
+      "properties": {
+        "recommended": {"anyOf": [{"$ref": "#/$defs/candidate"}, {"type": "null"}]},
+        "outputs": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {"$ref": "#/$defs/audio"},
+              {
+                "type": "object",
+                "required": ["file", "rank", "score"],
+                "properties": {"file": {"type": "string"}, "rank": {"type": "integer", "minimum": 0}, "score": {"type": "number"}}
+              }
+            ]
+          }
+        },
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "status": {"enum": ["dry-run", "良い候補なし", "書き出し完了"]},
+        "candidates": {"type": "array", "items": {"$ref": "#/$defs/candidate"}},
+        "output": {"anyOf": [{"$ref": "#/$defs/audio"}, {"type": "null"}]},
+        "dry_run": {"const": true}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["total", "failed", "items", "no_match"],
+      "properties": {
+        "total": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["out", "status", "input"],
+            "properties": {
+              "out": {"type": "string"},
+              "status": {"enum": ["ok", "no-match", "dry-run", "error"]},
+              "input": {"type": "string"},
+              "waveforms": {"type": "array", "items": {"type": "string"}},
+              "error": {"type": "string"},
+              "recommended": {"anyOf": [{"$ref": "#/$defs/candidate"}, {"type": "null"}]},
+              "outputs": {
+                "type": "array",
+                "items": {
+                  "allOf": [
+                    {"$ref": "#/$defs/audio"},
+                    {
+                      "type": "object",
+                      "required": ["file", "rank", "score"],
+                      "properties": {"file": {"type": "string"}, "rank": {"type": "integer", "minimum": 0}, "score": {"type": "number"}}
+                    }
+                  ]
+                }
+              },
+              "warnings": {"type": "array", "items": {"type": "string"}},
+              "candidate_count": {"type": "integer", "minimum": 0}
+            },
+            "if": {"properties": {"status": {"const": "error"}}},
+            "then": {"required": ["error"]},
+            "else": {"required": ["recommended", "outputs", "warnings", "candidate_count"]}
+          }
+        },
+        "no_match": {"type": "integer", "minimum": 0},
+        "dry_run": {"const": true}
+      }
+    }
+  ]
+}

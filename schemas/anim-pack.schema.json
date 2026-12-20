@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "anim-pack",
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "required": [
+        "file",
+        "format",
+        "width",
+        "height",
+        "frames",
+        "fps",
+        "quality",
+        "bytes",
+        "original_timing",
+        "recommended",
+        "kept",
+        "max_display_error_ms",
+        "ssim",
+        "balanced_score"
+      ],
+      "properties": {
+        "file": {"type": "string"},
+        "format": {"enum": ["gif", "webp", "sprite", "apng", "avif"]},
+        "width": {"type": "integer", "minimum": 0},
+        "height": {"type": "integer", "minimum": 0},
+        "frames": {"type": "integer", "minimum": 0},
+        "fps": {"type": "number"},
+        "quality": {"type": "integer", "minimum": 0},
+        "bytes": {"type": "integer", "minimum": 0},
+        "original_timing": {"type": "boolean"},
+        "recommended": {"type": "boolean"},
+        "kept": {"type": "boolean"},
+        "max_display_error_ms": {"type": "number"},
+        "ssim": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "balanced_score": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "embed_bytes": {"type": "integer", "minimum": 0},
+        "decoded_duration_ms": {"type": "number"}
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "loops",
+        "warnings",
+        "poster",
+        "prefer",
+        "duration_ms",
+        "duration_error_ms",
+        "uniform_max_error_ms",
+        "budget_bytes",
+        "embed_budget_bytes",
+        "candidates",
+        "recommended"
+      ],
+      "properties": {
+        "loops": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "poster": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": ["file", "frame", "bytes"],
+              "properties": {
+                "file": {"type": "string"},
+                "frame": {"type": "integer", "minimum": 0},
+                "bytes": {"type": "integer", "minimum": 0}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "prefer": {"enum": ["smooth", "quality", "small", "balanced"]},
+        "duration_ms": {"type": "integer", "minimum": 0},
+        "duration_error_ms": {"type": "number"},
+        "uniform_max_error_ms": {"type": "number"},
+        "budget_bytes": {"type": "integer", "minimum": 0},
+        "embed_budget_bytes": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "candidates": {"type": "array", "items": {"$ref": "#/$defs/candidate"}},
+        "recommended": {"anyOf": [{"$ref": "#/$defs/candidate"}, {"type": "null"}]}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["loops", "warnings", "dry_run", "input", "candidates"],
+      "properties": {
+        "loops": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "dry_run": {"const": true},
+        "input": {
+          "type": "object",
+          "required": ["file", "width", "height", "frames", "duration_ms"],
+          "properties": {
+            "file": {"type": "string"},
+            "width": {"type": "integer", "minimum": 0},
+            "height": {"type": "integer", "minimum": 0},
+            "frames": {"type": "integer", "minimum": 0},
+            "duration_ms": {"type": "integer", "minimum": 0}
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["file", "format", "width", "height", "frames", "fps", "quality"],
+            "properties": {
+              "file": {"type": "string"},
+              "format": {"enum": ["gif", "webp", "sprite", "apng", "avif"]},
+              "width": {"type": "integer", "minimum": 0},
+              "height": {"type": "integer", "minimum": 0},
+              "frames": {"type": "integer", "minimum": 0},
+              "fps": {"type": "number"},
+              "quality": {"type": "integer", "minimum": 0}
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["total", "failed", "items", "no_match"],
+      "properties": {
+        "total": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["out", "status", "input", "budget_bytes", "recommended"],
+            "properties": {
+              "out": {"type": "string"},
+              "status": {"enum": ["ok", "no-match", "dry-run", "error"]},
+              "input": {"type": "string"},
+              "budget_bytes": {"type": "integer"},
+              "recommended": {"anyOf": [{"$ref": "#/$defs/candidate"}, {"type": "null"}]},
+              "error": {"type": "string"},
+              "candidate_count": {"type": "integer", "minimum": 0},
+              "warnings": {"type": "array", "items": {"type": "string"}},
+              "poster": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": ["file", "frame", "bytes"],
+                    "properties": {
+                      "file": {"type": "string"},
+                      "frame": {"type": "integer", "minimum": 0},
+                      "bytes": {"type": "integer", "minimum": 0}
+                    }
+                  },
+                  {"type": "null"}
+                ]
+              },
+              "embed_budget_bytes": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}
+            },
+            "if": {"properties": {"status": {"const": "error"}}},
+            "then": {"required": ["error"]},
+            "else": {"required": ["candidate_count", "warnings", "poster", "embed_budget_bytes"]}
+          }
+        },
+        "no_match": {"type": "integer", "minimum": 0},
+        "dry_run": {"const": true}
+      }
+    }
+  ]
+}

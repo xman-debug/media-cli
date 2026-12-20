@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+
+class InputError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise InputError(message)
+
+
+def protect(target, inputs, force):
+    if target.is_symlink():
+        raise InputError(f"出力がシンボリックリンクです {target}")
+    if target.exists():
+        if not target.is_file() or any(target.samefile(src) for src in inputs):
+            raise InputError(f"上書き不可 {target}")
+        if not force:
+            raise InputError(f"既存出力 {target} (--force で置換)")
+
+
+def publish(tmp, out, inputs, force):
+    files = sorted(tmp.iterdir())
+    for f in files:
+        protect(out / f.name, inputs, force)
+    for f in files:
+        if force:
+            os.replace(f, out / f.name)
+        else:
+            os.link(f, out / f.name)
+
+
+def options(p):
+    p.add_argument("--version",action="version",version="%(prog)s 1.19.0")
+    p.add_argument("--force", action="store_true", help="既存出力を置換")
+    p.add_argument("--json", action="store_true", help="標準出力を JSON にする")
+    level = p.add_mutually_exclusive_group()
+    level.add_argument("--quiet",action="store_true",help="通常表示と警告を抑制（JSON・エラーは維持）")
+    level.add_argument("--verbose",action="store_true",help="処理条件を標準エラーに追加")
+    keys = "threshold min-area merge-gap max-regions per-image ignore-preset".split()
+    p.add_argument("--config",type=Path,help="TOML設定（CLI優先） "+", ".join(keys))
+    args = p.parse_args()
+    if args.config is None:
+        return args
+    try:
+        import tomllib
+        with args.config.open("rb") as stream:
+            config = tomllib.load(stream)
+    except ImportError:
+        raise InputError("--config には Python 3.11 以上が必要です")
+    except (OSError,ValueError) as exc:
+        raise InputError(f"設定を読めません {exc}")
+    defaults = []
+    for key,value in config.items():
+        if key not in keys or type(value) not in (str,int,float):
+            raise InputError(f"未対応の設定または型 {key}")
+        if key=="threshold" and args.threshold_preset:
+            continue
+        defaults.append(f"--{key}={value}")
+    # Reuse argparse's converters and choices. CLI store actions win.
+    return p.parse_args(defaults+sys.argv[1:])
+
+
+from PIL import Image, ImageDraw
+import re
+from functools import reduce
+
+
+import heapq
+
+
+def regions(mask, gap, minimum, limit):
+    # 水平ランを上下の近接ランと連結。右端と下端は含まない。
+    from collections import deque
+    active = deque()
+    parents, boxes = {}, {}
+    kept = []
+    total = count = serial = 0
+
+    def finish(box):
+        nonlocal total, count
+        x,y,r,b,n = box
+        if n>=minimum:
+            total += 1
+            count += n
+            item = (n,-y,-x,r,b)
+            if len(kept)<limit:
+                heapq.heappush(kept,item)
+            else:
+                heapq.heappushpop(kept,item)
+
+    def root(i):
+        while parents[i]!=i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    # When the gap spans the width, only vertical gaps can split components.
+    if gap >= len(mask[0])-2:
+        box = None
+        for y,row in enumerate(mask):
+            x = row.find(b"\x01")
+            if x < 0:
+                continue
+            r = row.rfind(b"\x01")+1
+            if box and y-box[3]>gap:
+                finish(box)
+                box = None
+            if not box:
+                box = [x,y,r,y+1,0]
+            box[0],box[2],box[3] = min(box[0],x),max(box[2],r),y+1
+            box[4] += row.count(1)
+        if box:
+            finish(box)
+        mask = ()
+
+    pattern = re.compile(b"\x01+")
+    for y,row in enumerate(mask):
+        runs = []
+        for match in pattern.finditer(row):
+            x,r = match.span()
+            if runs and x-runs[-1][1]<=gap:
+                runs[-1][1] = r
+                runs[-1][2] += r-x
+            else:
+                runs.append([x,r,r-x])
+        current = []
+        for x,r,run_count in runs:
+            i = serial
+            serial += 1
+            parents[i] = i
+            boxes[i] = [x,y,r,y+1,run_count]
+            current.append((x,r,i))
+        while active and y-active[0][0]>gap+1:
+            active.popleft()
+        for _,previous in active:
+            j = 0
+            for x,r,i in current:
+                while j<len(previous) and previous[j][1]+gap<x:
+                    j += 1
+                k = j
+                while k<len(previous) and previous[k][0]<=r+gap:
+                    a,b = root(i),root(previous[k][2])
+                    if a!=b:
+                        parents[b] = a
+                        u,v = boxes[a],boxes.pop(b)
+                        boxes[a] = [min(u[0],v[0]),min(u[1],v[1]),max(u[2],v[2]),max(u[3],v[3]),u[4]+v[4]]
+                    k += 1
+        if current:
+            active.append((y,current))
+        # Only components touching an active row can grow.
+        if len(parents)>4096:
+            active = deque((yy,[(x,r,root(k)) for x,r,k in line]) for yy,line in active)
+            live = {k for _,line in active for _,_,k in line}
+            for k in boxes.keys()-live:
+                finish(boxes.pop(k))
+            parents = {k:k for k in live}
+    for box in boxes.values():
+        finish(box)
+    result = [dict(x=-x,y=-y,width=r+x,height=b+y,pixels=n)
+              for n,y,x,r,b in sorted(kept,reverse=True)]
+    return result,total,count
+
+
+def blackout(image, ignored, x=0, y=0):
+    for ix,iy,iw,ih in ignored:
+        left,top = max(0,ix-x),max(0,iy-y)
+        right,bottom = min(image.width,ix+iw-x),min(image.height,iy+ih-y)
+        if left<right and top<bottom:
+            image.paste((0,0,0,255),(left,top,right,bottom))
+
+
+def draw(tmp, images, changes, per_image, hidden):
+    marked = images[1].copy()
+    pen = ImageDraw.Draw(marked)
+    cells = []
+    for i,c in enumerate(changes,1):
+        x,y,w,h = (c[k] for k in ("x","y","width","height"))
+        pen.rectangle((x,y,x+w-1,y+h-1),outline="#ff2655",width=min(3,(min(w,h)+1)//2))
+        box = (max(0,x-5),max(0,y-5),min(x+w+5,marked.width),min(y+h+5,marked.height))
+        scale = min(1,440/(box[2]-box[0]),320/(box[3]-box[1]))
+        cells.append((i,box, max(1,round((box[3]-box[1])*scale))))
+    blackout(marked,hidden)
+    marked.save(tmp/"marked.png")
+    pages = []
+    for offset in range(0,max(1,len(cells)),per_image):
+        name = "changes.png" if not offset else f"changes-{len(pages)+1:03}.png"
+        draw_page(tmp/name,images,cells[offset:offset+per_image])
+        pages.append(name)
+    return pages
+
+
+def draw_page(path,images,cells):
+    layout = []
+    left,top,bottom = 0,0,0
+    for i,box,h in cells:
+        step = max(144,min(440,box[2]-box[0])+16)
+        if left+2*step>960:
+            left,top = 0,bottom
+        layout.append((i,box,left,top,step))
+        left += 2*step
+        bottom = max(bottom,top+h+42)
+    if bottom>60000:
+        raise InputError("領域が多すぎます。--min-area か --merge-gap を増やしてください")
+    board = Image.new("RGB",(960,max(64,bottom)),"#192431")
+    pen = ImageDraw.Draw(board)
+    if not cells:
+        pen.text((16,20),"No changes")
+    for i,box,left,top,step in layout:
+        for j,label in enumerate(["Before","After"]):
+            tile = images[j].crop(box)
+            tile.thumbnail((440,320))
+            x = left+j*step+8
+            pen.text((x,top+8),f"#{i} {label}",fill="#70dcca" if j else "white")
+            board.paste(tile,(x,top+30),tile)
+    board.save(path)
+
+
+def html_report(folder, a, pages, changes, total, count, ratio):
+    from base64 import b64encode
+    from html import escape
+    with (folder/"report.html").open("w",encoding="utf-8") as out:
+        def picture(name, label):
+            data = b64encode((folder/name).read_bytes()).decode("ascii")
+            out.write(f'<img alt="{label}" src="data:image/png;base64,{data}">')
+
+        out.write("""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>画面差分レポート</title><style>
+body{margin:0 auto;padding:20px;max-width:960px;background:#f4f6fa;color:#192431;
+font:16px/1.65 system-ui,sans-serif;overflow-wrap:anywhere}
+h1{margin:0;font-size:1.8rem}h2{font-size:1.15rem;margin:28px 0 8px}
+strong{color:#075c54}img{display:block;max-width:100%;height:auto;margin:auto}
+ol{padding-left:2.5em;font-variant-numeric:tabular-nums}li{padding:6px;border-bottom:1px solid #ccd4dd}
+</style></head><body><main><h1>画面差分レポート</h1>""")
+        out.write(f'<p>{escape(a.before.name)} → {escape(a.after.name)}</p>')
+        out.write(f'<strong>変更{total}領域 ｜ {count:,} px（{ratio:.5%}）</strong>'
+                  f'<p>表示 {len(changes)} 件。赤枠は変更箇所です。</p>')
+        picture("marked.png","変更後の全体像")
+        for i,name in enumerate(pages):
+            start = i*a.per_image
+            group = changes[start:start+a.per_image]
+            if not group:
+                out.write("<p>変更なし</p>")
+                break
+            out.write(f'<h2>#{start+1}〜{start+len(group)}　左が変更前、右が変更後</h2>')
+            picture(name,f"変更前後の比較 {i+1}枚目")
+            out.write(f'<ol start="{start+1}">')
+            for c in group:
+                out.write('<li>左上 ({x}, {y})　{width} × {height}　変更 {pixels} px</li>'.format(**c))
+            out.write("</ol>")
+        out.write("</main></body></html>")
+
+
+def main():
+    p = Parser(description="スクリーンショットを比較。終了 0 一致、1 変更あり、2 エラー")
+    p.add_argument("before",type=Path)
+    p.add_argument("after",type=Path)
+    p.add_argument("--out",type=Path,default=Path("delta"),help="出力先 (delta)")
+    p.add_argument("--threshold-rgba",metavar="R,G,B,A",help="各成分の許容差 0〜255（--threshold より優先）")
+    levels = p.add_mutually_exclusive_group()
+    levels.add_argument("--threshold-preset",choices=["jpeg"],help="JPEG向け RGB 28、A 12（--threshold-rgba 優先）")
+    levels.add_argument("--threshold",type=int,default=12,help="RGBA 最大差がこの値を超えた画素を抽出 (12)")
+    p.add_argument("--min-area",type=int,default=6,metavar="PIXELS",help="統合後の変更画素数がこの値未満の領域を除外（既定6、1で除外なし）")
+    p.add_argument("--merge-gap",type=int,default=3,help="許容する空白 px (3)")
+    p.add_argument("--export-regions",action="store_true",help="表示領域ごとに比較前後のPNGを保存")
+    p.add_argument("--fill-ignored-all",action="store_true",help="一覧・注釈・HTML・切り出しの除外部分を不透明な黒で塗る")
+    p.add_argument("--fill-ignored",action="store_true",help="切り出しPNG内の除外部分を不透明な黒で塗る")
+    p.add_argument("--padding",type=int,help="--export-regions の余白 px（既定0）")
+    p.add_argument("--max-regions",type=int,default=500,help="表示領域上限 (500)")
+    p.add_argument("--per-image",type=int,default=40,help="1枚の領域数 1〜150 (40)")
+    p.add_argument("--allow-resize",action="store_true",help="幅・高さごとの小さい方に縮小して比較")
+    p.add_argument("--ignore-rect",action="append",default=[],metavar="x,y,w,h",
+                   help="比較画像の左上基準で除外する矩形（複数可）")
+    p.add_argument("--ignore-preset",choices=["statusbar"],help="比較高さの上44/794を除外")
+    p.add_argument("--dry-run",action="store_true",help="解析結果を表示し、保存しない")
+    p.add_argument("--batch",action="store_true",help="2ディレクトリ直下の同名ファイルを比較し要約JSONを出力")
+    p.add_argument("--save-failed",type=Path,help="一括の失敗番号・名前をJSON保存")
+    p.add_argument("--retry-failed",type=Path,help="同じ一括入力から失敗一覧の項目だけ再処理")
+    p.add_argument("--html-report",action="store_true",help="変更領域の一覧を単一の report.html に保存")
+    a = options(p)
+    if a.threshold_preset=="jpeg" and a.threshold_rgba is None:
+        a.threshold_rgba = "28,28,28,12"
+    if (a.save_failed or a.retry_failed) and (not a.batch or getattr(a,"dry_run",False)):
+        raise InputError("失敗一覧には --batch が必要です（dry-run不可）")
+    if a.batch:
+        return batch(a)
+    result = compare(a)
+    if a.json:
+        print(json.dumps(result,ensure_ascii=False))
+    return int(bool(result["regions"]))
+
+
+def retry_plan(a, tool, inputs, jobs, root):
+    # Only select existing jobs. Never take paths or command lines from JSON.
+    context = dict(tool=tool, inputs=[str(p.absolute()) for p in inputs])
+    if a.retry_failed:
+        try:
+            with a.retry_failed.open(encoding="utf-8") as stream:
+                saved = json.load(stream)
+        except (OSError,ValueError) as exc:
+            raise InputError(f"失敗一覧を読めません {exc}")
+        if root.resolve() in a.retry_failed.resolve().parents:
+            raise InputError("失敗一覧は出力先の外に置いてください")
+        if not isinstance(saved,dict) or any(saved.get(k)!=v for k,v in context.items()):
+            raise InputError("失敗一覧のツールまたは入力順が一致しません")
+        keys = saved.get("failed")
+        if (not isinstance(keys,list) or any(type(k) not in (int,str) or k not in jobs for k in keys)
+                or len(set(keys))!=len(keys)):
+            raise InputError("失敗一覧の番号または名前が不正です")
+        jobs = {k:jobs[k] for k in keys}
+    if a.save_failed:
+        target = a.save_failed.resolve()
+        for path in [*inputs,root,a.config,a.retry_failed]:
+            if path and Path(os.path.realpath(path)) in (target,*target.parents):
+                raise InputError("失敗一覧は入力・出力と別の場所に保存してください")
+        protect(a.save_failed,[p for p in [*inputs,a.config,a.retry_failed] if p and p.exists()],a.force)
+        a.save_failed.parent.mkdir(parents=True,exist_ok=True)
+    return jobs,context
+
+
+def save_failures(a, context, jobs, rows):
+    if a.save_failed:
+        keys = [k for k,row in zip(jobs,rows) if "error" in row]
+        with tempfile.TemporaryDirectory(dir=a.save_failed.parent) as tmp:
+            (Path(tmp)/a.save_failed.name).write_text(json.dumps(dict(**context,failed=keys))+"\n",encoding="utf-8")
+            publish(Path(tmp),a.save_failed.parent,[p for p in [a.config,a.retry_failed] if p],a.force)
+
+
+def check_destination(root, folder, sources):
+    # Check lexical parents before resolving, including dangling links.
+    if any(part.is_symlink() for part in (folder,*folder.parents)):
+        raise InputError("出力経路にシンボリックリンクがあります")
+    dest = folder.resolve()
+    if root.resolve() in sources or any(dest==src or dest in src.parents for src in sources):
+        raise InputError("出力先が入力と重複しています")
+
+
+def batch(a):
+    files = [f for folder in (a.before,a.after) for f in folder.iterdir()
+             if f.is_symlink() or f.is_file()]
+    names = sorted({f.name for f in files})
+    sources = {Path(os.path.realpath(f)) for f in [a.before,a.after,*files]}
+    if a.config:
+        sources.add(a.config.resolve())
+    if not names:
+        raise InputError("比較対象なし")
+    rows = []
+    changed = failed = 0
+    maximum = 0.0
+    jobs,context = retry_plan(a,"shot-delta",[a.before,a.after],dict.fromkeys(names),a.out)
+    for name in jobs:
+        out = a.out/name
+        row = dict(name=name,out=str(out))
+        try:
+            if Path(name).name!=name or "\\" in name:
+                raise InputError("安全でないファイル名")
+            check_destination(a.out,out,sources)
+            item = argparse.Namespace(**vars(a))
+            item.before,item.after,item.out,item.json = a.before/name,a.after/name,out,True
+            result = compare(item)
+            if a.export_regions:
+                row["regions"] = result["regions"]
+            changed += bool(result["regions"])
+            maximum = max(maximum,result["changed_ratio"])
+            for key in ("status","changed_pixels","region_count","pages"):
+                row[key] = result[key]
+        except Exception as exc:
+            failed += 1
+            row.update(status="エラー",error=str(exc) or type(exc).__name__)
+        rows.append(row)
+    save_failures(a,context,jobs,rows)
+    ratio = f"{maximum:.5%}" if failed<len(rows) else "算出不可"
+    if not a.quiet:
+        print(f"全{len(rows)}件  変更あり {changed}件  最大変更率 {ratio}  失敗 {failed}件",file=sys.stderr)
+    print(json.dumps(dict(**({"dry_run":True} if a.dry_run else {}),total=len(rows),failed=failed,changed=changed,
+                          unchanged=len(rows)-failed-changed,items=rows),ensure_ascii=False))
+    return 2 if failed else int(bool(changed))
+
+
+def compare(a):
+    if a.fill_ignored and not a.export_regions:
+        raise InputError("--fill-ignored は --export-regions と併用してください")
+    if a.padding is not None and (not a.export_regions or a.padding<0):
+        raise InputError("--padding は --export-regions と併用し0以上です")
+    ignored = []
+    for spec in a.ignore_rect:
+        try:
+            x,y,w,h = map(int,spec.split(","))
+            if min(x,y)<0 or min(w,h)<1:
+                raise ValueError
+        except ValueError:
+            raise InputError("--ignore-rect は非負の座標と正の寸法 x,y,w,h を指定してください")
+        ignored.append([x,y,w,h])
+    if a.max_regions<1 or not 1<=a.per_image<=150:
+        raise InputError("領域上限は1以上、1枚の領域数は1〜150")
+    if a.min_area<1:
+        raise InputError("--min-area は1以上の整数で指定してください")
+    if not 0<=a.threshold<=255 or a.merge_gap<0:
+        raise InputError("閾値は0〜255、間隔は0以上")
+    tables = None
+    if a.threshold_rgba is not None:
+        if not re.fullmatch(r"[0-9]{1,3}(,[0-9]{1,3}){3}",a.threshold_rgba) or any(
+                t>255 for t in map(int,a.threshold_rgba.split(","))):
+            raise InputError("--threshold-rgba は各0〜255の R,G,B,A です")
+        tables = [[int(i>t) for i in range(256)] for t in map(int,a.threshold_rgba.split(","))]
+    paths = [a.before,a.after]
+    images = []
+    for path in paths:
+        if not path.is_file() or not path.stat().st_size:
+            raise InputError(f"ファイルがないか空です {path}")
+        with Image.open(path) as im:
+            suffix = path.suffix.lower()
+            # Avoid loading all optional Pillow plugins on the usual screenshot path.
+            expected = "PNG" if suffix==".png" else Image.registered_extensions().get(suffix)
+            if expected and im.format!=expected:
+                raise InputError(f"拡張子と画像形式が一致しません {path} ({im.format})")
+            if im.width*im.height>16000000 or max(im.size)>32768:
+                raise InputError("画像上限超過（1600万画素、各辺32768まで）")
+            images.append(im.convert("RGBA"))
+    size = tuple(map(min,zip(*(im.size for im in images))))
+    if a.ignore_preset:
+        ignored.append([0,0,size[0],max(1,round(size[1]*44/794))])
+    if images[0].size!=images[1].size:
+        if not a.allow_resize:
+            raise InputError("画像寸法が一致しません")
+        # Avoid Lanczos lobes carrying ignored content across the boundary.
+        kernel = Image.Resampling.BOX if ignored else Image.Resampling.LANCZOS
+        images = [im.resize(size,kernel) if im.size!=size else im for im in images]
+    # Premultiply to ignore invisible RGB under fully transparent pixels.
+    from PIL import ImageChops
+    mask = []
+    lut = [int(i>a.threshold) for i in range(256)]
+    # Bound temporary premultiplied buffers even for large screenshots.
+    for top in range(0,size[1],256):
+        box = (0,top,size[0],min(top+256,size[1]))
+        diff = ImageChops.difference(*(im.crop(box).convert("RGBa") for im in images))
+        if tables:
+            raw = reduce(ImageChops.lighter,(c.point(t) for c,t in zip(diff.split(),tables))).tobytes()
+        else:
+            raw = reduce(ImageChops.lighter,diff.split()).point(lut).tobytes()
+        mask.extend(bytearray(raw[i:i+size[0]]) for i in range(0,len(raw),size[0]))
+        del diff
+    for x,y,w,h in ignored:
+        w = max(0,min(w,size[0]-x))
+        for row in mask[y:y+h]:
+            row[x:x+w] = bytes(w)
+    if a.verbose:
+        print(f"詳細 {a.before} → {a.after} {size} 閾値{a.threshold_rgba or a.threshold} 統合距離{a.merge_gap}px 最小変更画素数{a.min_area}",file=sys.stderr)
+    changes,total,count = regions(mask,a.merge_gap,a.min_area,a.max_regions)
+    ratio = count/(size[0]*size[1])
+    if a.export_regions:
+        pad = a.padding or 0
+        for i,c in enumerate(changes,1):
+            x,y = c["x"],c["y"]
+            left,top = max(0,x-pad),max(0,y-pad)
+            c.update(number=i,crop=dict(x=left,y=top,
+                width=min(size[0],x+c["width"]+pad)-left,
+                height=min(size[1],y+c["height"]+pad)-top,
+                before=f"region-{i:03}-before.png",after=f"region-{i:03}-after.png"))
+    pages = []
+    if not a.dry_run:
+        a.out.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=a.out) as d:
+            hidden = ignored if a.fill_ignored_all else []
+            for image in images:
+                blackout(image,hidden)
+            pages = draw(Path(d),images,changes,a.per_image,hidden)
+            if a.export_regions:
+                for c in changes:
+                    crop = c["crop"]
+                    x,y = crop["x"],crop["y"]
+                    for image,key in zip(images,("before","after")):
+                        tile = image.crop((x,y,x+crop["width"],y+crop["height"]))
+                        if a.fill_ignored and not hidden:
+                            blackout(tile,ignored,x,y)
+                        tile.save(Path(d)/crop[key])
+            if a.html_report:
+                html_report(Path(d),a,pages,changes,total,count,ratio)
+            publish(Path(d),a.out,paths,a.force)
+    status = "変更あり" if changes else "変更なし"
+    if not a.json and not a.quiet:
+        print(("dry-run " if a.dry_run else "")+f"{status} {count}px ({ratio:.5%}) {total}領域（表示{len(changes)}件、{len(pages)}枚）")
+        for i,c in enumerate(changes,1):
+            print(f'#{i} x={c["x"]} y={c["y"]} {c["width"]}×{c["height"]} {c["pixels"]}px')
+    return dict(**({"dry_run":True} if a.dry_run else {}),status=status,ignore_rects=ignored,comparison_size=images[0].size,changed_pixels=count,changed_ratio=ratio,
+                              region_count=total,shown_count=len(changes),pages=pages,regions=changes)
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print("エラー", " ".join(str(exc).split()) or type(exc).__name__, file=sys.stderr)
+        sys.exit(2)
+

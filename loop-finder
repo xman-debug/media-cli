@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+import argparse
+import csv
+from fractions import Fraction
+import re
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+
+class InputError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise InputError(message)
+
+
+def protect(target, inputs, force):
+    if target.is_symlink():
+        raise InputError(f"出力がシンボリックリンクです {target}")
+    if target.exists():
+        if not target.is_file() or any(target.samefile(src) for src in inputs):
+            raise InputError(f"上書き不可 {target}")
+        if not force:
+            raise InputError(f"既存出力 {target} (--force で置換)")
+
+
+def publish(tmp, out, inputs, force):
+    files = sorted(tmp.iterdir())
+    for f in files:
+        protect(out / f.name, inputs, force)
+    for f in files:
+        if force:
+            os.replace(f, out / f.name)
+        else:
+            os.link(f, out / f.name)
+
+
+def options(p):
+    p.add_argument("--version",action="version",version="%(prog)s 1.19.0")
+    p.add_argument("--force", action="store_true", help="既存出力を置換")
+    p.add_argument("--json", action="store_true", help="標準出力を JSON にする")
+    level = p.add_mutually_exclusive_group()
+    level.add_argument("--quiet",action="store_true",help="通常表示と警告を抑制（JSON・エラーは維持）")
+    level.add_argument("--verbose",action="store_true",help="処理条件を標準エラーに追加")
+    keys = "format min-sec max-sec top search-start search-end bpm-range min-gap-sec".split()
+    p.add_argument("--config",type=Path,help="TOML設定（CLI優先） "+", ".join(keys))
+    args = p.parse_args()
+    if args.config is None:
+        return args
+    try:
+        import tomllib
+        with args.config.open("rb") as stream:
+            config = tomllib.load(stream)
+    except ImportError:
+        raise InputError("--config には Python 3.11 以上が必要です")
+    except (OSError,ValueError) as exc:
+        raise InputError(f"設定を読めません {exc}")
+    defaults = []
+    for key,value in config.items():
+        if key not in keys or type(value) not in (str,int,float):
+            raise InputError(f"未対応の設定または型 {key}")
+        defaults.append(f"--{key}={value}")
+    # Reuse argparse's converters and choices. CLI store actions win.
+    return p.parse_args(defaults+sys.argv[1:])
+
+
+import subprocess
+
+
+def run(*cmd, payload=None):
+    r = subprocess.run(cmd, capture_output=True, input=payload)
+    if r.returncode:
+        raise InputError(r.stderr.decode(errors="replace").strip()[:240] or "デコード失敗")
+    return r.stdout
+
+
+def probe(path, stream):
+    if not path.stat().st_size:
+        raise InputError(f"空のファイルです {path}")
+    data = run("ffprobe", "-v", "error", "-select_streams", stream,
+               "-show_streams", "-show_format", "-of", "json", str(path.resolve()))
+    info = json.loads(data)
+    suffix = path.suffix.lower()
+    detected = info["format"]["format_name"].split(",")
+    if suffix in {".wav",".mp3",".ogg",".flac",".m4a"} and (suffix[1:]) not in detected:
+        raise InputError(f"拡張子と内容が一致しません {path} ({detected[0]})")
+    streams = info["streams"]
+    if not streams:
+        raise InputError("対象ストリームがありません")
+    return streams[0]
+
+import wave
+import numpy as np
+
+
+def decode(path):
+    if not path.is_file():
+        raise InputError("音声ファイルがありません")
+    s = probe(path,"a:0")
+    rate,channels = int(s["sample_rate"]),int(s["channels"])
+    if channels not in (1,2) or not 1<=rate<=192000:
+        raise InputError("対応は192kHz以下のモノラル・ステレオです")
+    limit = min(rate*300,15000000)
+    if float(s.get("duration",0))*rate>limit+rate:
+        raise InputError("5分または1500万サンプル/チャンネルを超えています")
+    raw = run("ffmpeg","-v","error","-xerror","-i",str(path.resolve()),"-map","0:a:0",
+              "-t",str(limit/rate+0.1),"-f","f32le","-")
+    data = np.frombuffer(raw,dtype="<f4").reshape(-1,channels)
+    if not len(data):
+        raise InputError("音声サンプルがありません")
+    if len(data)>limit:
+        raise InputError("5分または1500万サンプル/チャンネルを超えています")
+    if not np.isfinite(data).all():
+        raise InputError("非有限の音声値です")
+    return data,rate
+
+
+def trim_bounds(data,rate):
+    # Only trim from the outside. Keep internal rests and original sample indices.
+    def leading(block):
+        raw = run("ffmpeg","-v","error","-f","f32le","-ar",str(rate),
+                  "-ac",str(block.shape[1]),"-i","-","-af",
+                  "silenceremove=start_periods=1:start_threshold=-50dB:start_mode=any",
+                  "-f","f32le","-",payload=block.tobytes())
+        return len(block)-len(raw)//(block.shape[1]*4)
+    first = leading(data)
+    return (first,first) if first == len(data) else (first,len(data)-leading(data[::-1]))
+
+
+def similarity(a,b):
+    # Equal amplitude and phase yield 1. Quiet pairs carry no evidence.
+    energy = np.sum(a*a+b*b,dtype=np.float64)
+    if energy < 1e-12*a.size:
+        return 0.
+    return float(2*np.sum(a*b,dtype=np.float64)/energy)
+
+
+def peaks(data,lo,hi,stride):
+    # Linear autocorrelation, normalized by energy in the two overlapping parts.
+    n = len(data)//stride
+    length = 1 << (2*n-1).bit_length()
+    power = np.zeros(length//2+1)
+    energy = np.zeros(n+1)
+    for c in range(data.shape[1]):
+        x = data[:n*stride,c].reshape(n,stride).mean(axis=1,dtype=float)
+        x -= x.mean()
+        power += np.abs(np.fft.rfft(x,length))**2
+        energy[1:] += np.cumsum(x*x)
+    corr = np.fft.irfft(power,length)[:n]
+    low,high = max(1,lo//stride),min(n-1,math.ceil(hi/stride))
+    k = np.arange(low,high+1)
+    den = energy[n-k]+energy[n]-energy[k]
+    scores = 2*corr[k]/np.maximum(den,1e-12)
+    idx = np.flatnonzero((scores>=0.3)&(scores>=np.r_[-np.inf,scores[:-1]])&
+                         (scores>=np.r_[scores[1:],-np.inf]))
+    return k[idx[np.argsort(-scores[idx].round(7),kind="stable")]]*stride
+
+
+def search(data,rate,lo,hi,fade,top,gap=None,*,alternate=False):
+    # Require supporting audio after the selected end, including the crossfade.
+    window = max(64,fade, min(rate//4,lo//2))
+    hi = min(hi,len(data)-window)
+    if hi<lo or lo<=fade or np.max(np.std(data,axis=0,dtype=float))<1e-6:
+        return []
+    stride = max(1,rate//6000)
+    x = data-data.mean(axis=0,dtype=float).astype("f")
+    alternatives = []
+    results = {}
+    for coarse in peaks(x,lo,hi,stride)[:max(32,top*4)]:
+        coarse = int(coarse)
+        l,r = max(lo,coarse-stride),min(hi,coarse+stride)
+        span = len(x)-r
+        sample = np.linspace(0,span-1,min(4096,span),dtype=int)
+        ref = x[sample]
+        lag = max(range(l,r+1),key=lambda t:similarity(ref,x[sample+t]))
+        if lag in results:
+            continue
+        span = len(x)-lag
+        sample = np.linspace(0,span-1,min(65536,span),dtype=int)
+        repeat = similarity(x[sample],x[sample+lag])
+        if repeat<0.48 or (span < max(2*window,lag//8) and repeat < 0.9):
+            continue
+        def seam(start):
+            return similarity(x[start:start+window],x[start+lag:start+lag+window])
+        starts = np.linspace(0,span-window,min(32,span-window+1),dtype=int)
+        scored = [(int(pos),seam(pos)) for pos in starts]
+        start,local = max(scored,key=lambda pair:pair[1])
+        if local<0.7:
+            continue
+        # Less than two periods leave only partial support for the lag.
+        penalty = 0.05 * max(0, 1-span/lag)
+        score = round(min(1.,0.6*repeat+0.4*local)-penalty,6)
+        results[lag] = dict(start_sample=start,end_sample=start+lag,start=start/rate,
+                            end=(start+lag)/rate,length=lag/rate,score=score)
+        # Evaluation only. Preserve the original ranking before filling vacancies.
+        if alternate:
+            for pos,quality in scored:
+                if pos!=start and quality>=0.7:
+                    alternatives.append(dict(results[lag],start_sample=pos,end_sample=pos+lag,
+                        start=pos/rate,end=(pos+lag)/rate,
+                        score=round(min(1.,0.6*repeat+0.4*quality)-penalty,6)))
+    # A comparable shorter period explains its multiples with more repetitions.
+    for lag,row in results.items():
+        for shorter,base in results.items():
+            multiple = round(lag/shorter)
+            if (multiple >= 2 and abs(lag/multiple-shorter) <= rate*.002
+                    and (row["score"] < .995 or base["score"] >= .995)
+                    and 0 < row["score"]-base["score"] <= .14):
+                row["score"] = round(base["score"]-.000001,6)
+                break
+    ranked = sorted(results.values(),key=lambda r:(-r["score"],r["length"]))
+    if gap is None:
+        return ranked[:top]
+    ranked.extend(sorted(alternatives,key=lambda r:(-r["score"],r["length"])))
+    selected = []
+    for row in ranked:
+        if all(row["start_sample"] >= prev["end_sample"]+gap or
+               prev["start_sample"] >= row["end_sample"]+gap for prev in selected):
+            selected.append(row)
+            if len(selected)==top:
+                break
+    return selected
+
+
+def seam_jump(block):
+    return float(np.max(np.abs(block[-1]-block[0])))
+
+
+def output_length(row,rate,repeat):
+    total = (row["end_sample"]-row["start_sample"])*repeat
+    if total>min(rate*300,15000000):
+        raise InputError("繰り返し後は5分かつ1500万サンプル/ch以内です")
+    return total
+
+
+def export(path,data,rate,best,fade,across=False,loudnorm=False,repeat=1,curve=None):
+    start,end = best["start_sample"],best["end_sample"]
+    total = output_length(best,rate,repeat)
+    audio = data[start:end].copy()
+    before = seam_jump(audio)
+    if (across or curve) and fade:
+        pair = np.concatenate([data[end:end+fade],audio[:fade]])
+        graph = (f"asplit[a][b];[a]atrim=end_sample={fade}[x];"
+                 f"[b]atrim=start_sample={fade},asetpts=PTS-STARTPTS[y];"
+                 f"[x][y]acrossfade=ns={fade}")
+        if curve:
+            graph += f":c1={curve}:c2={curve}"
+        raw = run("ffmpeg","-v","error","-f","f32le","-ar",str(rate),"-ac",str(audio.shape[1]),
+                  "-i","-","-filter_complex",graph,"-f","f32le","-",payload=pair.astype("<f4").tobytes())
+        if len(raw)!=pair.nbytes//2:
+            raise RuntimeError("acrossfade の出力長不一致")
+        audio[:fade] = np.frombuffer(raw,"<f4").reshape(audio[:fade].shape)
+    elif fade:
+        # Join the continuation after the end to the head, preserving period.
+        weight = np.linspace(0,1,fade,dtype="f")[:,None]
+        audio[:fade] = data[end:end+fade]*(1-weight)+audio[:fade]*weight
+    if loudnorm:
+        # Restore the original sample rate after dynamic loudnorm.
+        raw = run("ffmpeg","-v","error","-f","f32le","-ar",str(rate),"-ac",str(audio.shape[1]),
+                  "-i","-","-af",f"loudnorm=I=-16:TP=-1.5:LRA=11,aresample={rate},apad,atrim=end_sample={len(audio)}",
+                  "-f","f32le","-",payload=audio.astype("<f4").tobytes())
+        if len(raw)!=audio.nbytes:
+            raise RuntimeError("loudnorm の出力長不一致")
+        normalized = np.frombuffer(raw,"<f4").reshape(audio.shape)
+        if not np.isfinite(normalized).all() or not normalized.any():
+            raise InputError("loudnorm 出力が無効です")
+        audio = normalized
+    fmt = path.suffix.lower()[1:]
+    clipped = bool(audio.min() <= -1 or audio.max() >= 32767/32768)
+    if fmt=="wav":
+        samples = np.clip(np.rint(audio*32768),-32768,32767).astype("<i2")
+        with wave.open(str(path),"wb") as out:
+            out.setparams((audio.shape[1],2,rate,total,"NONE","not compressed"))
+            block = samples.tobytes()
+            for _ in range(repeat):
+                out.writeframesraw(block)
+        with wave.open(str(path),"rb") as check:
+            if (check.getframerate()!=rate or check.getnframes()!=total or
+                    check.getnchannels()!=audio.shape[1] or check.getsampwidth()!=2 or
+                    any(check.readframes(len(audio))!=block for _ in range(repeat))):
+                raise RuntimeError("WAV再読込検査失敗")
+        decoded = samples.astype("f")/32768
+    else:
+        codec = {"ogg":"libvorbis","mp3":"libmp3lame"}[fmt]
+        filters = ["-af",f"aloop=loop={repeat-1}:size={len(audio)}"] if repeat>1 else []
+        run("ffmpeg","-v","error","-f","f32le","-ar",str(rate),"-ac",str(audio.shape[1]),
+            "-i","-",*filters,"-c:a",codec,"-ar",str(rate),str(path.resolve()),payload=audio.astype("<f4").tobytes())
+        decoded,out_rate = decode(path)
+        if out_rate!=rate or not len(decoded) or decoded.shape[1]!=audio.shape[1]:
+            raise InputError("圧縮音声の再読込検査失敗")
+    peak = float(np.max(np.abs(decoded)))
+    rms = math.sqrt(float(np.mean(decoded*decoded,dtype=float)))
+    return dict(repeat=repeat,requested_samples=total,samples=total if fmt=="wav" else len(decoded),
+                seconds=(total if fmt=="wav" else len(decoded))/rate,rate=rate,channels=audio.shape[1],
+                seam_jump_before=before,seam_jump_after=seam_jump(decoded),
+                crossfade_samples=fade,format=fmt,peak=peak,rms=rms,clipping=clipped or peak>=1)
+
+
+def main():
+    p = Parser(description="自己相関でループ区間を探索し、推奨を原音のレート・チャンネル数で保存")
+    p.add_argument("--dry-run",action="store_true",help="解析結果を表示し、保存しない")
+    p.add_argument("--batch",action="store_true",help="複数音源を番号別に保存し要約JSONを出力")
+    p.add_argument("input",nargs="+",type=Path,help="wav/mp3/ogg 等")
+    p.add_argument("--out",type=Path,help="出力先 (loop.選択形式、一括時はディレクトリ loops)")
+    p.add_argument("--format",choices=["wav","ogg","mp3"],default="wav",help="出力形式 (wav)")
+    p.add_argument("--min-sec",type=float,default=1,help="最短秒数 (1)")
+    p.add_argument("--max-sec",type=float,default=30,help="最長秒数 (30)")
+    p.add_argument("--repeat",type=int,default=1,help="確認用に処理済み区間を指定回数収録（既定1）")
+    p.add_argument("--loudnorm",action="store_true",help="書き出し時にFFmpegで音量正規化（目標 -16 LUFS）")
+    p.add_argument("--fade-curve",choices=["tri","qsin","hsin","qua","exp"],
+                   help="FFmpeg acrossfade の両側に同じ曲線を使用（混合時間0なら無効）")
+    fades = p.add_mutually_exclusive_group()
+    fades.add_argument("--seam-ms",type=float,help="FFmpeg acrossfadeで開始部を混合 (ms、0で無効)")
+    fades.add_argument("--crossfade-ms",type=float,default=20,help="開始部の混合時間 ms (20、0で無効)")
+    p.add_argument("--csv",action="store_true",help="候補一覧を出力音声と同じ基底名のCSVに保存")
+    p.add_argument("--waveform",action="store_true",help="各候補の元区間を順位別の波形PNGに保存")
+    p.add_argument("--non-overlap",action="store_true",help="上位から重なる区間を除く")
+    p.add_argument("--min-gap-sec",type=float,help="非重複区間の端同士の最小間隔（秒）")
+    p.add_argument("--top",type=int,default=5,help="上位件数 1〜50 (5)")
+    p.add_argument("--trim-silence",action="store_true",help="探索範囲の前後の無音を除外（-50 dB）")
+    p.add_argument("--search-start",type=float,default=0,help="探索開始秒 (0)")
+    p.add_argument("--search-end",type=float,help="探索終了秒 (既定は末尾)")
+    p.add_argument("--export-top",type=int,help="順位・スコア付き音声 を上位 N 件出力 (1〜50)")
+    p.add_argument("--bpm-range",metavar="MIN-MAX",help="1ループ4拍換算のBPM範囲（両端含む）")
+    p.add_argument("--save-failed",type=Path,help="一括の失敗番号・名前をJSON保存")
+    p.add_argument("--retry-failed",type=Path,help="同じ一括入力から失敗一覧の項目だけ再処理")
+    a = options(p)
+    if (a.save_failed or a.retry_failed) and (not a.batch or getattr(a,"dry_run",False)):
+        raise InputError("失敗一覧には --batch が必要です（dry-run不可）")
+    if a.repeat<1:
+        raise InputError("--repeat は正の整数です")
+    if a.seam_ms is not None:
+        a.crossfade_ms = a.seam_ms
+    slow = fast = None
+    if a.bpm_range is not None:
+        if not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?-[0-9]+(?:[.][0-9]+)?",a.bpm_range):
+            raise InputError("--bpm-range は MIN-MAX で指定してください")
+        slow,fast = map(Fraction,a.bpm_range.split("-"))
+        if not 0 < slow <= fast:
+            raise InputError("BPMは正の昇順で指定してください")
+    if a.export_top is not None and not 1<=a.export_top<=50:
+        raise InputError("--export-top は1〜50です")
+    if not 0<=a.search_start<1e9 or (a.search_end is not None and not a.search_start<a.search_end<1e9):
+        raise InputError("探索秒は0以上の昇順で指定してください")
+    if not (0<a.min_sec<=a.max_sec<1e9 and 0<=a.crossfade_ms<a.min_sec*1000 and 1<=a.top<=50):
+        raise InputError("秒数は正の昇順、フェードは0以上かつ最短区間未満、topは1〜50")
+    if a.batch:
+        return batch(a,slow,fast)
+    if len(a.input)!=1:
+        raise InputError("複数入力には --batch が必要です")
+    a.input = a.input[0]
+    return convert(a,slow,fast)
+
+
+def retry_plan(a, tool, inputs, jobs, root):
+    # Only select existing jobs. Never take paths or command lines from JSON.
+    context = dict(tool=tool, inputs=[str(p.absolute()) for p in inputs])
+    if a.retry_failed:
+        try:
+            with a.retry_failed.open(encoding="utf-8") as stream:
+                saved = json.load(stream)
+        except (OSError,ValueError) as exc:
+            raise InputError(f"失敗一覧を読めません {exc}")
+        if root.resolve() in a.retry_failed.resolve().parents:
+            raise InputError("失敗一覧は出力先の外に置いてください")
+        if not isinstance(saved,dict) or any(saved.get(k)!=v for k,v in context.items()):
+            raise InputError("失敗一覧のツールまたは入力順が一致しません")
+        keys = saved.get("failed")
+        if (not isinstance(keys,list) or any(type(k) not in (int,str) or k not in jobs for k in keys)
+                or len(set(keys))!=len(keys)):
+            raise InputError("失敗一覧の番号または名前が不正です")
+        jobs = {k:jobs[k] for k in keys}
+    if a.save_failed:
+        target = a.save_failed.resolve()
+        for path in [*inputs,root,a.config,a.retry_failed]:
+            if path and Path(os.path.realpath(path)) in (target,*target.parents):
+                raise InputError("失敗一覧は入力・出力と別の場所に保存してください")
+        protect(a.save_failed,[p for p in [*inputs,a.config,a.retry_failed] if p and p.exists()],a.force)
+        a.save_failed.parent.mkdir(parents=True,exist_ok=True)
+    return jobs,context
+
+
+def save_failures(a, context, jobs, rows):
+    if a.save_failed:
+        keys = [k for k,row in zip(jobs,rows) if "error" in row]
+        with tempfile.TemporaryDirectory(dir=a.save_failed.parent) as tmp:
+            (Path(tmp)/a.save_failed.name).write_text(json.dumps(dict(**context,failed=keys))+"\n",encoding="utf-8")
+            publish(Path(tmp),a.save_failed.parent,[p for p in [a.config,a.retry_failed] if p],a.force)
+
+
+def check_destination(root, folder, sources):
+    # Check lexical parents before resolving, including dangling links.
+    if any(part.is_symlink() for part in (folder,*folder.parents)):
+        raise InputError("出力経路にシンボリックリンクがあります")
+    dest = folder.resolve()
+    if root.resolve() in sources or any(dest==src or dest in src.parents for src in sources):
+        raise InputError("出力先が入力と重複しています")
+
+
+def batch(a,slow,fast):
+    rows = []
+    failed = missing = 0
+    sources = {Path(os.path.realpath(src)) for src in a.input}
+    if a.config:
+        sources.add(a.config.resolve())
+    jobs,context = retry_plan(a,"loop-finder",a.input,dict(enumerate(a.input,1)),a.out or Path("loops"))
+    for i,src in jobs.items():
+        folder = (a.out or Path("loops"))/f"{i:04d}"
+        row = dict(input=str(src),out=str(folder))
+        try:
+            check_destination(folder.parent,folder,sources)
+            item = argparse.Namespace(**vars(a))
+            item.input,item.out = src,folder/("loop."+a.format)
+            result = convert(item,slow,fast)
+            if a.waveform and not a.dry_run:
+                row["waveforms"] = [c["waveform"] for c in result["candidates"]]
+            row.update(status="dry-run" if a.dry_run else ("ok" if result["recommended"] else "no-match"),
+                       recommended=result["recommended"],outputs=result["outputs"],
+                       warnings=result["warnings"],candidate_count=len(result["candidates"]))
+            missing += row["status"]=="no-match"
+        except Exception as exc:
+            failed += 1
+            row.update(status="error",error=str(exc) or type(exc).__name__)
+        rows.append(row)
+    save_failures(a,context,jobs,rows)
+    print(json.dumps(dict(**({"dry_run":True} if a.dry_run else {}),total=len(rows),failed=failed,no_match=missing,items=rows),ensure_ascii=False))
+    return 2 if failed else int(bool(missing))
+
+
+def convert(a,slow=None,fast=None):
+    if a.out is None:
+        a.out = Path("loop."+a.format)
+    if a.out.suffix.lower()!="."+a.format:
+        raise InputError("出力拡張子を --format に合わせてください")
+    if not a.input.is_file():
+        raise InputError("入力がありません")
+    if a.export_top is None and not a.dry_run:
+        protect(a.out,[a.input],a.force)
+    try:
+        data,rate = decode(a.input)
+    except (ValueError,KeyError,ArithmeticError) as e:
+        raise InputError(f"音声情報が不正です {e}")
+    fade = round(rate*a.crossfade_ms/1000)
+    if a.crossfade_ms and fade<2:
+        raise InputError("フェードは2サンプル以上または0を指定してください")
+    first = math.ceil(a.search_start*rate)
+    stop = len(data) if a.search_end is None else min(len(data),math.floor(a.search_end*rate))
+    if first>=stop:
+        raise InputError("探索範囲が空です")
+    if a.trim_silence:
+        left,right = trim_bounds(data[first:stop],rate)
+        first,stop = first+left,first+right
+    lo,hi = math.ceil(a.min_sec*rate),math.floor(a.max_sec*rate)
+    if a.bpm_range:
+        lo = max(lo,math.ceil(240*rate/fast))
+        hi = min(hi,math.floor(240*rate/slow))
+    gap = 0 if a.non_overlap else None
+    if a.min_gap_sec is not None:
+        if not 0<=a.min_gap_sec<1e9:
+            raise InputError("--min-gap-sec は0以上10億未満です")
+        gap = math.ceil(a.min_gap_sec*rate)
+    if a.verbose:
+        print(f"詳細 {a.input} {rate} Hz 探索[{first},{stop}) 周期{lo}〜{hi} samples",file=sys.stderr)
+    candidates = search(data[first:stop],rate,lo,hi,fade,max(a.top,a.export_top or 0),gap)
+    for rank,row in enumerate(candidates,1):
+        # Frozen empirical precision on eval_confidence.py, seeds 74000–74019.
+        row["confidence"] = 77/80 if rank==1 else 2/282 if rank<=5 else None
+        row["bpm"] = 240*rate/(row["end_sample"]-row["start_sample"])
+        for key in ("start","end"):
+            row[key+"_sample"] += first
+            row[key] = row[key+"_sample"]/rate
+    best = candidates[0] if candidates else None
+    info = None
+    outputs = []
+    if a.dry_run:
+        for row in candidates[:a.export_top or 1]:
+            row["requested_samples"] = output_length(row,rate,a.repeat)
+    elif best or a.csv:
+        a.out.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=a.out.parent) as d:
+            for rank,row in enumerate(candidates[:a.export_top or 1],1):
+                name = a.out.name if not a.export_top else f"{a.out.stem}-{rank:02d}-{row['score']:.6f}.{a.format}"
+                result = export(Path(d)/name,data,rate,row,fade,a.seam_ms is not None,a.loudnorm,a.repeat,a.fade_curve)
+                outputs.append(dict(file=str(a.out.parent/name),rank=rank,score=row["score"],**result))
+                if rank==1:
+                    info = result
+            if a.waveform and not a.dry_run:
+                for rank,row in enumerate(candidates,1):
+                    samples = data[row["start_sample"]:row["end_sample"]]
+                    name = f"{a.out.stem}-{rank:02d}-wave.png"
+                    graph = (f"showwavespic=s={min(1200,len(samples))}x320:split_channels=1:"
+                             "colors=0x087eae|0xd35626:draw=full:filter=peak")
+                    run("ffmpeg","-v","error","-f","f32le","-ar",str(rate),"-ac",str(data.shape[1]),
+                        "-i","-","-filter_complex",graph,"-frames:v","1","-f","image2","-update","1",
+                        str(Path(d).resolve()/name),payload=samples.tobytes())
+                    if not (Path(d)/name).is_file():
+                        raise InputError("波形を生成できません")
+                    row["waveform"] = str(a.out.parent/name)
+            if a.csv:
+                fields = "rank start_sample end_sample start end length score confidence bpm".split()
+                if a.waveform:
+                    fields.append("waveform")
+                with (Path(d)/a.out.with_suffix(".csv").name).open("w",encoding="utf-8",newline="") as stream:
+                    writer = csv.DictWriter(stream,fieldnames=fields)
+                    writer.writeheader()
+                    for rank,row in enumerate(candidates,1):
+                        writer.writerow(dict(rank=rank,**row))
+            publish(Path(d),a.out.parent,[a.input],a.force)
+    status = "dry-run" if a.dry_run else "良い候補なし" if not best else "書き出し完了"
+    warnings = [r["file"]+" クリッピングの可能性あり" for r in outputs if r["clipping"]]
+    if a.format == "mp3":
+        warnings.append("mp3 出力はブラウザの <audio loop> 再生で継ぎ目に無音ギャップが入ります。シームレス再生には wav と WebAudio によるサンプル単位ループを推奨します")
+    if not a.quiet:
+        for message in warnings:
+            print("警告",message,file=sys.stderr)
+    result = dict(status=status,candidates=candidates,recommended=best,output=info,outputs=outputs,warnings=warnings)
+    if a.dry_run:
+        result["dry_run"] = True
+    if a.batch:
+        return result
+    if a.json:
+        print(json.dumps(result,ensure_ascii=False))
+    elif not a.quiet:
+        print(status)
+        if best:
+            print("開始秒 終了秒 長さ秒 スコア BPM(4拍) 信頼度(合成音の順位別周期正解率)")
+            for r in candidates:
+                label = "未評価" if r["confidence"] is None else f'{r["confidence"]:.2%}'
+                print(*(round(r[k],6) for k in ("start","end","length","score","bpm")),label)
+                if a.waveform and not a.dry_run:
+                    print(r["waveform"])
+            for result in outputs:
+                print(result["file"],rate,"Hz",data.shape[1],"ch",result["samples"],"samples","peak",result["peak"],"RMS",result["rms"],"境界差",result["seam_jump_before"],"→",result["seam_jump_after"])
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print("エラー", " ".join(str(exc).split()) or type(exc).__name__, file=sys.stderr)
+        sys.exit(2 if isinstance(exc, InputError) else 1)
+
