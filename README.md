@@ -1,5 +1,7 @@
 # media-cli — 素材制作 CLI 3本セット
 
+> Three media CLIs: anim-pack converts video/frames into loop assets within a byte budget, shot-delta detects changed regions between screenshots, and loop-finder finds seamless audio loop points. AI-assisted development.
+
 動画・連番画像を容量予算内のループ素材へ変換する `anim-pack`、2枚の画像の差分領域を検出する `shot-delta`、音声からループ候補を探して書き出す `loop-finder` の3本セットです。各ファイルは単独で実行できる Python スクリプトで、共通の版数は 1.19.0（`--version`）です。
 
 [用途別の実行例と結果の読み方](COOKBOOK.md) ｜ [変更履歴](CHANGELOG.md) ｜ [OSS調査](OSS-SURVEY.md)
